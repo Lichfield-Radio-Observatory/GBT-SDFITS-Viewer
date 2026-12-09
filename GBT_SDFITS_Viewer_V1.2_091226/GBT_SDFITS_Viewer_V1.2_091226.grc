@@ -1,0 +1,2793 @@
+options:
+  parameters:
+    author: Andrew Thornett
+    catch_exceptions: 'True'
+    category: '[GRC Hier Blocks]'
+    cmake_opt: ''
+    comment: ''
+    copyright: (c) Andrew Thornett 2026 - GNU AGPL v3 - BETA software, no warranty - contact@astronomy.me.uk
+    description: 'Version V1.2 BETA (9 December 2026, 091226). Reads, displays and converts Green Bank Observatory (GBT) SDFITS files: spectra, GBTIDL-style calibration (TP, PS, FS, Nod), waterfall, time series, row data, scan summary, FITS headers, and conversion to FITS/PNG/JPG/BMP with metadata CSV.'
+    gen_cmake: 'On'
+    gen_linking: dynamic
+    generate_options: qt_gui
+    hier_block_src_path: '.:'
+    id: gbt_sdfits_viewer
+    max_nouts: '0'
+    output_language: python
+    placement: (0,0)
+    qt_qss_theme: ''
+    realtime_scheduling: ''
+    run: 'True'
+    run_command: '{python} -u {filename}'
+    run_options: prompt
+    sizing_mode: fixed
+    thread_safe_setters: ''
+    title: GBT SDFITS Viewer V1.2 BETA 091226
+    window_size: (1500,950)
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 8
+    - 8
+    rotation: 0
+    state: enabled
+blocks:
+- name: samp_rate
+  id: variable
+  parameters:
+    comment: Tiny idle stream only - keeps the flowgraph running
+    value: '1000'
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 208
+    - 12
+    rotation: 0
+    state: enabled
+- name: fits_file
+  id: parameter
+  parameters:
+    alias: ''
+    comment: 'Optional: file to open at start-up
+
+      (command line: -f path)'
+    hide: none
+    label: SDFITS file
+    short_id: f
+    type: str
+    value: ''
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 320
+    - 12
+    rotation: 0
+    state: enabled
+- name: sdfits_core
+  id: epy_module
+  parameters:
+    alias: ''
+    comment: 'SDFITS reader, GBTIDL-style calibration
+
+      and PyQt5 viewer (all embedded)'
+    source_code: |
+      """
+      GBT SDFITS Viewer - embedded module for GNU Radio Companion
+      Version V1.2 BETA - 9 December 2026 (091226)
+      Author: Andrew Thornett, Lichfield Radio Observatory - astronomy.me.uk
+      Feedback and problem reports: contact@astronomy.me.uk
+      Licence: GNU Affero General Public License version 3. BETA software, no warranty -
+      see DISCLAIMER below and the About tab.
+
+      Reads and displays Green Bank Observatory (GBT) SDFITS single-dish files
+      (and other SDFITS files that follow the same convention) without needing
+      astropy: the FITS reader below is pure numpy and memory-maps the data, so
+      multi-gigabyte VEGAS files open quickly.
+
+      Provides:
+        * FitsFile  - minimal FITS reader (headers + BINTABLE extensions)
+        * SDFits    - SDFITS model: row index, metadata, spectra, frequency axes
+        * GBTIDL-style calibration: total power (gettp), position switched
+          (getps), frequency switched with folding (getfs) and nodding (getnod)
+        * Spectrum processing: smoothing, Hanning, polynomial baselines, stats
+        * SDFITSViewer - PyQt5 GUI embedded in the GRC top block window
+        * write_demo_sdfits - creates a synthetic GBT-style test file
+      """
+
+      import os
+      import re
+      import math
+      import numpy as np
+
+      VERSION = "V1.2"
+      RELEASE_DATE = "9 December 2026"
+      RELEASE_DDMMYY = "091226"
+      PROGRAM_NAME = "GBT SDFITS Viewer and Converter"
+      FEEDBACK_EMAIL = "contact@astronomy.me.uk"
+      WEBSITE = "astronomy.me.uk"
+
+      DISCLAIMER = (
+          "Beta software. %(name)s is beta software, and it will stay that way. It is written by an "
+          "amateur radio astronomer, and I cannot promise that every bug or problem has been found and "
+          "removed. For that reason no version is ever declared final: every release carries the BETA "
+          "label.\n\n"
+          "No warranty. The software is provided free of charge and \"as is\", without any warranty or "
+          "guarantee of any kind, express or implied - including any guarantee that it is fit for a "
+          "particular purpose or that its results are correct.\n\n"
+          "No liability. The author, Andrew Thornett, accepts no liability for any loss, damage or other "
+          "problem arising from the use of the software or from being unable to use it. That includes "
+          "damage to equipment, loss or corruption of data, and decisions or publications based on its "
+          "results. Anyone who uses the software does so entirely at their own risk.\n\n"
+          "Security. As far as I am aware the software has no security weaknesses, but I cannot guarantee "
+          "that there are none, so it must be used at your own risk. Keep backups of your data and run it "
+          "on a computer and network you trust.\n\n"
+          "Please report problems. If you find a bug, a wrong result or anything that does not work as "
+          "described, please email %(mail)s with the version number, what you did and what happened."
+      ) % {"name": PROGRAM_NAME, "mail": FEEDBACK_EMAIL}
+
+      ABOUT_TEXT = (
+          "%s  %s BETA  -  %s (%s)\n"
+          "Author: Andrew Thornett, Lichfield Radio Observatory - %s\n"
+          "Feedback and problem reports: %s\n\n"
+          "Reads, displays, calibrates and converts Green Bank Telescope (GBT) SDFITS files.\n"
+          "Calibrated spectra are antenna temperature (Ta): they are not corrected for atmospheric "
+          "opacity or telescope efficiency.\n\n"
+          "Licence: free software under the GNU Affero General Public License version 3 "
+          "(https://www.gnu.org/licenses/agpl-3.0.html); see LICENSE.txt with the program.\n"
+          "The SDFITS format and GBTIDL, whose calibration methods the program follows, are the work of "
+          "the Green Bank Observatory. This program is independent of the observatory and is not "
+          "endorsed by it. Developed with the assistance of Claude AI (Anthropic).\n\n"
+          "DISCLAIMER - PERMANENT BETA\n\n%s\n"
+      ) % (PROGRAM_NAME, VERSION, RELEASE_DATE, RELEASE_DDMMYY, WEBSITE, FEEDBACK_EMAIL, DISCLAIMER)
+
+      C_KMS = 299792.458
+      BLOCK = 2880
+
+      # =====================================================================
+      #  Minimal FITS reader
+      # =====================================================================
+
+      _TFORM_RE = re.compile(r"^\s*(\d*)\s*([LXBIJKAEDCMPQ])")
+      _TFORM_DT = {"B": "u1", "I": ">i2", "J": ">i4", "K": ">i8",
+                   "E": ">f4", "D": ">f8", "C": ">c8", "M": ">c16"}
+
+
+      def _parse_value(text):
+          """Parse the value/comment part of a FITS card (columns 11-80)."""
+          s = text.strip()
+          if s.startswith("'"):
+              out, i = [], 1
+              while i < len(s):
+                  ch = s[i]
+                  if ch == "'":
+                      if i + 1 < len(s) and s[i + 1] == "'":
+                          out.append("'")
+                          i += 2
+                          continue
+                      break
+                  out.append(ch)
+                  i += 1
+              rest = s[i + 1:]
+              comment = rest.split("/", 1)[1].strip() if "/" in rest else ""
+              return "".join(out).rstrip(), comment
+          if "/" in s:
+              v, comment = s.split("/", 1)
+              v, comment = v.strip(), comment.strip()
+          else:
+              v, comment = s, ""
+          if v == "T":
+              return True, comment
+          if v == "F":
+              return False, comment
+          if v == "":
+              return None, comment
+          try:
+              return int(v), comment
+          except ValueError:
+              pass
+          try:
+              return float(v.replace("D", "E").replace("d", "e")), comment
+          except ValueError:
+              pass
+          return v, comment
+
+
+      class FitsHeader:
+          """Ordered FITS header with dict-like access (first occurrence wins)."""
+
+          def __init__(self, cards):
+              self.cards = cards          # raw 80-char strings (incl. END)
+              self.items = []             # (key, value, comment)
+              self._d = {}
+              last_str_key = None
+              for card in cards:
+                  key = card[:8].strip()
+                  if key == "END":
+                      break
+                  if key == "CONTINUE" and last_str_key is not None:
+                      val, com = _parse_value(card[8:])
+                      prev = self._d.get(last_str_key)
+                      if isinstance(prev, str) and prev.endswith("&") and isinstance(val, str):
+                          self._d[last_str_key] = prev[:-1] + val
+                      continue
+                  if card[8:10] == "= ":
+                      val, com = _parse_value(card[10:])
+                  else:
+                      val, com = None, card[8:].strip()
+                  self.items.append((key, val, com))
+                  if key and key not in ("COMMENT", "HISTORY") and key not in self._d:
+                      self._d[key] = val
+                  last_str_key = key if isinstance(val, str) else None
+
+          def get(self, key, default=None):
+              return self._d.get(key.upper(), default)
+
+          def __contains__(self, key):
+              return key.upper() in self._d
+
+          def __getitem__(self, key):
+              return self._d[key.upper()]
+
+          def text(self):
+              return "\n".join(c.rstrip() for c in self.cards if c.strip())
+
+
+      class FitsHDU:
+          def __init__(self, path, index, header, data_offset, data_size):
+              self.path = path
+              self.index = index
+              self.header = header
+              self.data_offset = data_offset
+              self.data_size = data_size
+              xt = header.get("XTENSION", None)
+              self.kind = "PRIMARY" if index == 0 else (xt or "UNKNOWN").strip()
+              self.name = str(header.get("EXTNAME", "PRIMARY" if index == 0 else "")).strip()
+              self.is_bintable = self.kind == "BINTABLE"
+              self._rec = None
+              self.columns = []           # list of dicts
+              self.colmap = {}            # UPPER name -> dict
+              if self.is_bintable:
+                  self._build_columns()
+
+          def _build_columns(self):
+              h = self.header
+              nf = int(h.get("TFIELDS", 0))
+              offset = 0
+              names, formats, offsets = [], [], []
+              used = set()
+              for i in range(1, nf + 1):
+                  tform = str(h.get("TFORM%d" % i, "1E"))
+                  m = _TFORM_RE.match(tform.upper())
+                  if not m:
+                      raise ValueError("Unsupported TFORM%d = %s" % (i, tform))
+                  rep = int(m.group(1)) if m.group(1) else 1
+                  code = m.group(2)
+                  name = str(h.get("TTYPE%d" % i, "COL%d" % i)).strip() or "COL%d" % i
+                  base = name
+                  k = 2
+                  while name.upper() in used:
+                      name = "%s_%d" % (base, k)
+                      k += 1
+                  used.add(name.upper())
+                  if code == "A":
+                      fmt, nbytes = "S%d" % max(rep, 1), rep
+                  elif code == "L":
+                      fmt, nbytes = ("u1", 1) if rep == 1 else ("(%d,)u1" % rep, rep)
+                  elif code == "X":
+                      nb = (rep + 7) // 8
+                      fmt, nbytes = ("u1", 1) if nb == 1 else ("(%d,)u1" % nb, nb)
+                  elif code in ("P", "Q"):
+                      dt = ">i4" if code == "P" else ">i8"
+                      fmt, nbytes = "(2,)" + dt, 8 if code == "P" else 16
+                  else:
+                      dt = _TFORM_DT[code]
+                      size = np.dtype(dt).itemsize
+                      fmt = dt if rep == 1 else "(%d,)%s" % (rep, dt)
+                      nbytes = size * rep
+                  col = {"name": name, "index": i, "code": code, "repeat": rep,
+                         "unit": str(h.get("TUNIT%d" % i, "") or "").strip(),
+                         "tdim": h.get("TDIM%d" % i, None),
+                         "tscal": h.get("TSCAL%d" % i, None),
+                         "tzero": h.get("TZERO%d" % i, None)}
+                  self.columns.append(col)
+                  self.colmap[name.upper()] = col
+                  if nbytes > 0:
+                      names.append(name)
+                      formats.append(fmt)
+                      offsets.append(offset)
+                  offset += nbytes
+              self.nrows = int(h.get("NAXIS2", 0))
+              rowlen = int(h.get("NAXIS1", offset))
+              self.dtype = np.dtype({"names": names, "formats": formats,
+                                     "offsets": offsets, "itemsize": max(rowlen, offset)})
+
+          @property
+          def rec(self):
+              if self._rec is None and self.is_bintable and self.nrows > 0:
+                  self._rec = np.memmap(self.path, dtype=self.dtype, mode="r",
+                                        offset=self.data_offset, shape=(self.nrows,))
+              return self._rec
+
+          def has(self, name):
+              return name.upper() in self.colmap
+
+          def column(self, name, rows=None):
+              """Return a column (scaled, strings decoded, logicals as bool)."""
+              col = self.colmap[name.upper()]
+              raw = self.rec[col["name"]]
+              if rows is not None:
+                  raw = raw[rows]
+              code = col["code"]
+              if code == "A":
+                  out = np.char.decode(np.asarray(raw), "ascii", errors="replace")
+                  return np.char.strip(out)
+              if code == "L":
+                  return np.asarray(raw) == ord("T")
+              arr = np.asarray(raw)
+              if col["tscal"] is not None or col["tzero"] is not None:
+                  arr = arr * float(col["tscal"] or 1.0) + float(col["tzero"] or 0.0)
+              return arr
+
+          def close(self):
+              self._rec = None
+
+
+      class FitsFile:
+          def __init__(self, path):
+              self.path = path
+              self.hdus = []
+              fsize = os.path.getsize(path)
+              with open(path, "rb") as f:
+                  pos = 0
+                  idx = 0
+                  while pos + BLOCK <= fsize:
+                      f.seek(pos)
+                      cards = []
+                      done = False
+                      while not done:
+                          blk = f.read(BLOCK)
+                          if len(blk) < BLOCK:
+                              done = True
+                              break
+                          pos += BLOCK
+                          for i in range(36):
+                              card = blk[i * 80:(i + 1) * 80].decode("ascii", "replace")
+                              cards.append(card)
+                              if card[:8].rstrip() == "END":
+                                  done = True
+                                  break
+                      if not cards or not any(c[:8].rstrip() == "END" for c in cards):
+                          break
+                      if idx == 0 and not cards[0].startswith("SIMPLE"):
+                          raise ValueError("Not a FITS file (no SIMPLE card)")
+                      hdr = FitsHeader(cards)
+                      bitpix = abs(int(hdr.get("BITPIX", 8)))
+                      naxis = int(hdr.get("NAXIS", 0))
+                      n = 0
+                      if naxis > 0:
+                          n = 1
+                          for k in range(1, naxis + 1):
+                              n *= int(hdr.get("NAXIS%d" % k, 0))
+                      pcount = int(hdr.get("PCOUNT", 0))
+                      gcount = int(hdr.get("GCOUNT", 1))
+                      size = (bitpix // 8) * gcount * (pcount + n) if naxis > 0 else 0
+                      self.hdus.append(FitsHDU(path, idx, hdr, pos, size))
+                      pos += ((size + BLOCK - 1) // BLOCK) * BLOCK
+                      idx += 1
+              if not self.hdus:
+                  raise ValueError("No FITS HDUs found")
+
+          def close(self):
+              for h in self.hdus:
+                  h.close()
+
+
+      # =====================================================================
+      #  SDFITS model
+      # =====================================================================
+
+      POL_CODES = {1: "I", 2: "Q", 3: "U", 4: "V", -1: "RR", -2: "LL", -3: "RL",
+                   -4: "LR", -5: "XX", -6: "YY", -7: "XY", -8: "YX"}
+
+      STRING_KEYS = ["OBJECT", "OBSMODE", "PROCTYPE", "PROCSCAN", "DATE-OBS", "CTYPE1",
+                     "CTYPE2", "CTYPE3", "VELDEF", "FRONTEND", "BACKEND", "SAMPLER",
+                     "POLARIZE", "OBSERVER", "PROJID", "TELESCOP", "TIMESTAMP",
+                     "RADESYS", "CAL", "SIG"]
+      NUM_KEYS = ["SCAN", "PROCSEQN", "PROCSIZE", "PLNUM", "IFNUM", "FDNUM", "INTNUM",
+                  "FEED", "CRVAL1", "CDELT1", "CRPIX1", "CRVAL2", "CRVAL3", "CRVAL4",
+                  "RESTFREQ", "BANDWID", "EXPOSURE", "DURATION", "TSYS", "TCAL", "LST",
+                  "AZIMUTH", "ELEVATIO", "VFRAME", "RVSYS", "VELOCITY", "TAMBIENT",
+                  "PRESSURE", "HUMIDITY", "FREQRES", "EQUINOX", "SITELONG", "SITELAT",
+                  "SITEELEV"]
+
+
+      class SDFits:
+          """An SDFITS file: all 'SINGLE DISH' style tables merged into one row index."""
+
+          def __init__(self, path):
+              self.path = path
+              self.name = os.path.basename(path)
+              self.fits = FitsFile(path)
+              self.tables = [h for h in self.fits.hdus if h.is_bintable and h.has("DATA")]
+              if not self.tables:
+                  raise ValueError("No binary table with a DATA column - not an SDFITS file?")
+              ti, ri = [], []
+              for k, t in enumerate(self.tables):
+                  ti.append(np.full(t.nrows, k, dtype=np.int32))
+                  ri.append(np.arange(t.nrows, dtype=np.int64))
+              self.tab_idx = np.concatenate(ti) if ti else np.zeros(0, np.int32)
+              self.row_idx = np.concatenate(ri) if ri else np.zeros(0, np.int64)
+              self.nrows = len(self.tab_idx)
+              self.meta = {}
+              for key in NUM_KEYS + STRING_KEYS:
+                  arr = self._gather(key)
+                  if arr is not None:
+                      self.meta[key] = arr
+              self._derive()
+
+          # ---- helpers ---------------------------------------------------
+          def _gather(self, key):
+              parts = []
+              found = False
+              for t in self.tables:
+                  if t.has(key):
+                      found = True
+                      v = t.column(key)
+                      if v.ndim > 1:
+                          v = v.reshape(len(v), -1)[:, 0]
+                      parts.append(v)
+                  elif key in t.header:
+                      found = True
+                      parts.append(np.array([t.header[key]] * t.nrows))
+                  else:
+                      parts.append(None)
+              if not found:
+                  return None
+              is_str = key in STRING_KEYS
+              out = []
+              for t, p in zip(self.tables, parts):
+                  if p is None:
+                      p = np.array([""] * t.nrows) if is_str else np.full(t.nrows, np.nan)
+                  if is_str:
+                      out.append(p.astype(str))
+                  else:
+                      try:
+                          out.append(p.astype(np.float64))
+                      except (ValueError, TypeError):
+                          out.append(np.full(t.nrows, np.nan))
+              return np.concatenate(out)
+
+          def has(self, key):
+              return key in self.meta
+
+          def m(self, key, default=np.nan):
+              """Metadata array for all rows (default-filled if absent)."""
+              if key in self.meta:
+                  return self.meta[key]
+              if isinstance(default, str):
+                  return np.array([default] * self.nrows)
+              return np.full(self.nrows, default, dtype=np.float64)
+
+          def _derive(self):
+              n = self.nrows
+              # CAL / SIG flags as booleans
+              for key in ("CAL", "SIG"):
+                  if key in self.meta:
+                      s = np.char.upper(self.meta[key].astype(str))
+                      self.meta[key + "_B"] = np.isin(s, ["T", "TRUE", "1"])
+                  else:
+                      self.meta[key + "_B"] = np.zeros(n, bool) if key == "CAL" else np.ones(n, bool)
+              # PLNUM from polarisation if missing
+              if "PLNUM" not in self.meta:
+                  src = self.meta.get("CRVAL4", self.meta.get("POLARIZE"))
+                  self.meta["PLNUM"] = self._enumerate(src) if src is not None else np.zeros(n)
+              if "FDNUM" not in self.meta:
+                  src = self.meta.get("FEED")
+                  self.meta["FDNUM"] = self._enumerate(src) if src is not None else np.zeros(n)
+              if "IFNUM" not in self.meta:
+                  src = self.meta.get("SAMPLER")
+                  if src is None and "CRVAL1" in self.meta:
+                      src = np.round(self.meta["CRVAL1"] / 1e5)  # 100 kHz bins
+                  self.meta["IFNUM"] = self._enumerate(src) if src is not None else np.zeros(n)
+              if "SCAN" not in self.meta:
+                  self.meta["SCAN"] = np.zeros(n)
+              if "OBJECT" not in self.meta:
+                  self.meta["OBJECT"] = np.array([""] * n)
+              # integration number within each (scan, plnum, ifnum, fdnum, cal, sig)
+              if "INTNUM" in self.meta:
+                  self.meta["INT"] = self.meta["INTNUM"].astype(np.int64)
+              else:
+                  keys = np.stack([self.meta["SCAN"], self.meta["PLNUM"], self.meta["IFNUM"],
+                                   self.meta["FDNUM"], self.meta["CAL_B"].astype(float),
+                                   self.meta["SIG_B"].astype(float)], axis=1)
+                  intn = np.zeros(n, np.int64)
+                  counter = {}
+                  for i, k in enumerate(map(tuple, keys)):
+                      c = counter.get(k, 0)
+                      intn[i] = c
+                      counter[k] = c + 1
+                  self.meta["INT"] = intn
+              # polarisation label
+              if "CRVAL4" in self.meta:
+                  self.meta["POL"] = np.array([POL_CODES.get(int(v), str(int(v))) if np.isfinite(v) else ""
+                                               for v in self.meta["CRVAL4"]])
+              elif "POLARIZE" in self.meta:
+                  self.meta["POL"] = self.meta["POLARIZE"]
+              else:
+                  self.meta["POL"] = np.array([""] * n)
+              # times
+              self.meta["TIME_S"] = np.arange(n, dtype=float)
+              if "DATE-OBS" in self.meta:
+                  try:
+                      d = np.array([s.strip().replace(" ", "T") for s in self.meta["DATE-OBS"]],
+                                   dtype="datetime64[ms]")
+                      self.meta["TIME_S"] = (d - d.min()).astype(np.float64) / 1000.0
+                  except Exception:
+                      pass
+
+          @staticmethod
+          def _enumerate(src):
+              vals, inv = np.unique(np.asarray(src), return_inverse=True)
+              return inv.astype(np.float64)
+
+          # ---- per-row data ------------------------------------------------
+          def nchan(self, i):
+              t = self.tables[self.tab_idx[i]]
+              col = t.colmap["DATA"]
+              return col["repeat"]
+
+          def spectrum(self, i):
+              t = self.tables[self.tab_idx[i]]
+              d = np.asarray(t.rec[t.colmap["DATA"]["name"]][self.row_idx[i]], dtype=np.float64).ravel()
+              col = t.colmap["DATA"]
+              if col["tscal"] is not None or col["tzero"] is not None:
+                  d = d * float(col["tscal"] or 1.0) + float(col["tzero"] or 0.0)
+              return d
+
+          def freq(self, i, nchan=None):
+              """Sky frequency axis (Hz) of row i as recorded (usually topocentric)."""
+              if nchan is None:
+                  nchan = self.nchan(i)
+              crval = self.m("CRVAL1", 0.0)[i]
+              cdelt = self.m("CDELT1", 1.0)[i]
+              crpix = self.m("CRPIX1", 1.0)[i]
+              if not np.isfinite(crval):
+                  crval = 0.0
+              if not np.isfinite(cdelt):
+                  cdelt = 1.0
+              if not np.isfinite(crpix):
+                  crpix = 1.0
+              return crval + (np.arange(nchan) + 1.0 - crpix) * cdelt
+
+          def row_dict(self, i):
+              """All column values (except DATA) for one row, as an ordered list."""
+              t = self.tables[self.tab_idx[i]]
+              r = self.row_idx[i]
+              out = [("(table)", "HDU %d  %s" % (t.index, t.name)), ("(row in table)", int(r))]
+              for col in t.columns:
+                  if col["name"].upper() == "DATA":
+                      d = self.spectrum(i)
+                      out.append(("DATA", "%d values  min %.5g  max %.5g  mean %.5g" %
+                                  (len(d), np.nanmin(d), np.nanmax(d), np.nanmean(d))))
+                      continue
+                  try:
+                      v = t.column(col["name"], rows=slice(r, r + 1))[0]
+                      if isinstance(v, np.ndarray) and v.size > 8:
+                          v = "array[%d] %s ..." % (v.size, np.array2string(v.ravel()[:8], precision=5))
+                      elif isinstance(v, np.ndarray):
+                          v = np.array2string(v.ravel(), precision=6)
+                      elif isinstance(v, (np.floating, float)):
+                          v = "%.10g" % v
+                      out.append((col["name"] + (" [%s]" % col["unit"] if col["unit"] else ""), v))
+                  except Exception as e:
+                      out.append((col["name"], "<%s>" % e))
+              out.append(("(derived) INT", int(self.meta["INT"][i])))
+              return out
+
+          # ---- selection helpers -------------------------------------------
+          def select(self, scan=None, plnum=None, ifnum=None, fdnum=None, cal=None, sig=None,
+                     obj=None, rows=None):
+              mask = np.ones(self.nrows, bool)
+              if scan is not None:
+                  mask &= self.meta["SCAN"] == scan
+              if plnum is not None:
+                  mask &= self.meta["PLNUM"] == plnum
+              if ifnum is not None:
+                  mask &= self.meta["IFNUM"] == ifnum
+              if fdnum is not None:
+                  mask &= self.meta["FDNUM"] == fdnum
+              if cal is not None:
+                  mask &= self.meta["CAL_B"] == bool(cal)
+              if sig is not None:
+                  mask &= self.meta["SIG_B"] == bool(sig)
+              if obj:
+                  mask &= self.meta["OBJECT"] == obj
+              idx = np.nonzero(mask)[0]
+              if rows is not None:
+                  idx = np.intersect1d(idx, rows)
+              return idx
+
+          def uniq(self, key, rows=None):
+              a = self.meta[key] if rows is None else self.meta[key][rows]
+              u = np.unique(a)
+              if u.dtype.kind == "f":
+                  u = u[np.isfinite(u)]
+              return list(u)
+
+          def scan_summary(self):
+              rows = []
+              for s in self.uniq("SCAN"):
+                  idx = np.nonzero(self.meta["SCAN"] == s)[0]
+                  i0 = idx[0]
+                  mode = self.m("OBSMODE", "")[i0] or self.m("PROCTYPE", "")[i0]
+                  rows.append({
+                      "Scan": int(s), "Object": self.meta["OBJECT"][i0],
+                      "Mode": mode, "Seq": _fmt_int(self.m("PROCSEQN")[i0]),
+                      "RestF GHz": _fmt(self.m("RESTFREQ")[i0] / 1e9, "%.6f"),
+                      "Ints": int(self.meta["INT"][idx].max() + 1),
+                      "nIF": len(np.unique(self.meta["IFNUM"][idx])),
+                      "nPol": len(np.unique(self.meta["PLNUM"][idx])),
+                      "nFeed": len(np.unique(self.meta["FDNUM"][idx])),
+                      "Az": _fmt(np.nanmean(self.m("AZIMUTH")[idx]), "%.2f"),
+                      "El": _fmt(np.nanmean(self.m("ELEVATIO")[idx]), "%.2f"),
+                      "Rows": len(idx),
+                      "Start": self.m("DATE-OBS", "")[i0],
+                  })
+              return rows
+
+          def close(self):
+              self.fits.close()
+
+
+      def _fmt(v, f):
+          try:
+              return f % v if np.isfinite(v) else ""
+          except Exception:
+              return str(v)
+
+
+      def _fmt_int(v):
+          try:
+              return str(int(v)) if np.isfinite(v) else ""
+          except Exception:
+              return str(v)
+
+
+      # =====================================================================
+      #  Calibration (GBTIDL-style)
+      # =====================================================================
+
+      class Spectrum:
+          def __init__(self, freq, data, units="counts", meta=None, label=""):
+              self.freq = np.asarray(freq, dtype=np.float64)
+              self.data = np.asarray(data, dtype=np.float64)
+              self.units = units
+              self.meta = meta or {}
+              self.label = label
+
+
+      def _inner(n, frac=0.1):
+          a = int(n * frac)
+          return slice(a, max(n - a, a + 1))
+
+
+      def calc_tsys(calon, caloff, tcal):
+          """GBTIDL dcmeantsys: Tsys = Tcal*<off>/<on-off> + Tcal/2 on inner 80%."""
+          s = _inner(len(calon))
+          den = np.nanmean(calon[s] - caloff[s])
+          if not np.isfinite(den) or den == 0:
+              return np.nan
+          return float(tcal * np.nanmean(caloff[s]) / den + tcal / 2.0)
+
+
+      def _tp_integrations(sd, idx):
+          """Pair cal-on / cal-off rows by integration -> list of dict per integration."""
+          out = []
+          if len(idx) == 0:
+              return out
+          cal = sd.meta["CAL_B"][idx]
+          ints = sd.meta["INT"][idx]
+          has_cal = cal.any() and (~cal).any()
+          for n in np.unique(ints):
+              sel = idx[ints == n]
+              if has_cal:
+                  on = sel[sd.meta["CAL_B"][sel]]
+                  off = sel[~sd.meta["CAL_B"][sel]]
+                  if len(on) == 0 or len(off) == 0:
+                      continue
+                  i_on, i_off = on[0], off[0]
+                  d_on, d_off = sd.spectrum(i_on), sd.spectrum(i_off)
+                  tcal = sd.m("TCAL", 1.0)[i_off]
+                  if not np.isfinite(tcal):
+                      tcal = 1.0
+                  tsys = calc_tsys(d_on, d_off, tcal)
+                  tp = 0.5 * (d_on + d_off)
+                  exp = np.nansum([sd.m("EXPOSURE", 1.0)[i_on], sd.m("EXPOSURE", 1.0)[i_off]])
+                  ref = i_off
+              else:
+                  ref = sel[0]
+                  tp = sd.spectrum(ref)
+                  tsys = sd.m("TSYS", 1.0)[ref]
+                  exp = sd.m("EXPOSURE", 1.0)[ref]
+              if not np.isfinite(exp) or exp <= 0:
+                  exp = 1.0
+              out.append({"int": int(n), "tp": tp, "tsys": tsys, "exposure": float(exp),
+                          "row": int(ref), "freq": sd.freq(ref, len(tp))})
+          return out
+
+
+      def _weight(exposure, cdelt, tsys):
+          if not np.isfinite(tsys) or tsys == 0:
+              return exposure * abs(cdelt)
+          return exposure * abs(cdelt) / tsys ** 2
+
+
+      def _avg(items):
+          """Weighted average of dicts with 'spec', 'w', 'tsys', 'exposure'."""
+          if not items:
+              raise ValueError("Nothing to average")
+          n = min(len(it["spec"]) for it in items)
+          ws = np.array([it["w"] for it in items], float)
+          if not np.all(np.isfinite(ws)) or ws.sum() <= 0:
+              ws = np.ones(len(items))
+          stack = np.array([it["spec"][:n] for it in items])
+          good = np.isfinite(stack)
+          wm = good * ws[:, None]
+          num = np.nansum(np.where(good, stack, 0) * ws[:, None], axis=0)
+          den = wm.sum(axis=0)
+          with np.errstate(invalid="ignore", divide="ignore"):
+              avg = np.where(den > 0, num / den, np.nan)
+          tsys = np.array([it.get("tsys", np.nan) for it in items], float)
+          tsys_avg = float(np.sqrt(np.nansum(ws * tsys ** 2) / ws.sum())) if np.isfinite(tsys).any() else np.nan
+          exposure = float(np.nansum([it.get("exposure", 0) for it in items]))
+          return avg, tsys_avg, exposure, n
+
+
+      def _meta_for(sd, i, **extra):
+          d = {"object": sd.meta["OBJECT"][i], "scan": int(sd.meta["SCAN"][i]),
+               "restfreq": sd.m("RESTFREQ")[i], "vframe": sd.m("VFRAME", 0.0)[i],
+               "veldef": sd.m("VELDEF", "")[i], "date": sd.m("DATE-OBS", "")[i],
+               "ifnum": int(sd.meta["IFNUM"][i]), "plnum": int(sd.meta["PLNUM"][i]),
+               "fdnum": int(sd.meta["FDNUM"][i]), "pol": sd.meta["POL"][i],
+               "elevation": sd.m("ELEVATIO")[i], "azimuth": sd.m("AZIMUTH")[i],
+               "cdelt": sd.m("CDELT1", 1.0)[i]}
+          d.update(extra)
+          return d
+
+
+      def raw_row(sd, i):
+          return Spectrum(sd.freq(i), sd.spectrum(i), "counts",
+                          _meta_for(sd, i, tsys=sd.m("TSYS")[i], exposure=sd.m("EXPOSURE")[i],
+                                    mode="raw row %d" % i, rows=[int(i)]),
+                          "Row %d (scan %d int %d)" % (i, sd.meta["SCAN"][i], sd.meta["INT"][i]))
+
+
+      def average_rows(sd, rows):
+          rows = np.asarray(rows)
+          if len(rows) == 0:
+              raise ValueError("No rows selected")
+          if len(rows) == 1:
+              return raw_row(sd, int(rows[0]))
+          items = []
+          for i in rows:
+              tsys = sd.m("TSYS")[i]
+              exp = sd.m("EXPOSURE", 1.0)[i]
+              items.append({"spec": sd.spectrum(i), "w": _weight(exp if np.isfinite(exp) else 1.0,
+                                                                 sd.m("CDELT1", 1.0)[i], tsys),
+                            "tsys": tsys, "exposure": exp})
+          avg, tsys, exposure, n = _avg(items)
+          i0 = int(rows[0])
+          return Spectrum(sd.freq(i0, n), avg, "counts",
+                          _meta_for(sd, i0, tsys=tsys, exposure=exposure, mode="average of %d rows" % len(rows),
+                                    rows=[int(r) for r in rows]),
+                          "Average of %d rows" % len(rows))
+
+
+      def gettp(sd, scan, ifnum=0, plnum=0, fdnum=0):
+          idx = sd.select(scan=scan, ifnum=ifnum, plnum=plnum, fdnum=fdnum)
+          sigrows = idx[sd.meta["SIG_B"][idx]] if sd.meta["SIG_B"][idx].any() else idx
+          ints = _tp_integrations(sd, sigrows)
+          if not ints:
+              raise ValueError("No data for scan %s IF %s pol %s feed %s" % (scan, ifnum, plnum, fdnum))
+          items = [{"spec": it["tp"], "w": _weight(it["exposure"], sd.m("CDELT1", 1.0)[it["row"]], it["tsys"]),
+                    "tsys": it["tsys"], "exposure": it["exposure"]} for it in ints]
+          avg, tsys, exposure, n = _avg(items)
+          i0 = ints[0]["row"]
+          return Spectrum(ints[0]["freq"][:n], avg, "counts",
+                          _meta_for(sd, i0, tsys=tsys, exposure=exposure, mode="Total power (gettp)",
+                                    per_int_tsys=[it["tsys"] for it in ints],
+                                    rows=[int(r) for r in sigrows]),
+                          "TP scan %d" % scan)
+
+
+      def _ps_core(sd, sig_idx, ref_idx):
+          sig = _tp_integrations(sd, sig_idx)
+          ref = _tp_integrations(sd, ref_idx)
+          if not sig or not ref:
+              raise ValueError("Missing signal or reference integrations")
+          m = min(len(sig), len(ref))
+          items = []
+          for k in range(m):
+              s, r = sig[k], ref[k]
+              n = min(len(s["tp"]), len(r["tp"]))
+              with np.errstate(invalid="ignore", divide="ignore"):
+                  ta = r["tsys"] * (s["tp"][:n] - r["tp"][:n]) / r["tp"][:n]
+              items.append({"spec": ta, "w": _weight(s["exposure"], sd.m("CDELT1", 1.0)[s["row"]], r["tsys"]),
+                            "tsys": r["tsys"], "exposure": s["exposure"], "row": s["row"],
+                            "freq": s["freq"][:n]})
+          return items
+
+
+      def _ps_pair(sd, scan):
+          """Find (on_scan, off_scan) for a position-switched pair containing scan."""
+          idx = np.nonzero(sd.meta["SCAN"] == scan)[0]
+          if len(idx) == 0:
+              raise ValueError("Scan %s not found" % scan)
+          i0 = idx[0]
+          seq = sd.m("PROCSEQN")[i0]
+          mode = str(sd.m("OBSMODE", "")[i0]).upper()
+          if not np.isfinite(seq):
+              seq = 1
+          first_scan = scan if seq == 1 else scan - (int(seq) - 1)
+          second_scan = first_scan + 1
+          is_offon = mode.startswith("OFFON")
+          if "PSWITCHOFF" in mode and seq == 1:
+              is_offon = True
+          if is_offon:
+              return second_scan, first_scan
+          return first_scan, second_scan
+
+
+      def getps(sd, scan, ifnum=0, plnum=0, fdnum=0):
+          on, off = _ps_pair(sd, scan)
+          sig_idx = sd.select(scan=on, ifnum=ifnum, plnum=plnum, fdnum=fdnum)
+          ref_idx = sd.select(scan=off, ifnum=ifnum, plnum=plnum, fdnum=fdnum)
+          if len(sig_idx) == 0 or len(ref_idx) == 0:
+              raise ValueError("Position-switch pair not found (on scan %d, off scan %d)" % (on, off))
+          items = _ps_core(sd, sig_idx, ref_idx)
+          avg, tsys, exposure, n = _avg(items)
+          i0 = items[0]["row"]
+          return Spectrum(items[0]["freq"][:n], avg, "Ta (K)",
+                          _meta_for(sd, i0, tsys=tsys, exposure=exposure,
+                                    mode="Position switched (getps) on %d / off %d" % (on, off),
+                                    rows=sorted(int(r) for r in np.concatenate([sig_idx, ref_idx]))),
+                          "PS %d/%d" % (on, off))
+
+
+      def getfs(sd, scan, ifnum=0, plnum=0, fdnum=0, fold=True):
+          idx = sd.select(scan=scan, ifnum=ifnum, plnum=plnum, fdnum=fdnum)
+          sig_idx = idx[sd.meta["SIG_B"][idx]]
+          ref_idx = idx[~sd.meta["SIG_B"][idx]]
+          if len(sig_idx) == 0 or len(ref_idx) == 0:
+              raise ValueError("Scan %d has no SIG=T / SIG=F phases - not frequency switched" % scan)
+          sig = _tp_integrations(sd, sig_idx)
+          ref = _tp_integrations(sd, ref_idx)
+          m = min(len(sig), len(ref))
+          items = []
+          for k in range(m):
+              s, r = sig[k], ref[k]
+              n = min(len(s["tp"]), len(r["tp"]))
+              with np.errstate(invalid="ignore", divide="ignore"):
+                  ta_s = r["tsys"] * (s["tp"][:n] - r["tp"][:n]) / r["tp"][:n]
+                  ta_r = s["tsys"] * (r["tp"][:n] - s["tp"][:n]) / s["tp"][:n]
+              fs_, fr_ = s["freq"][:n], r["freq"][:n]
+              if fold:
+                  order = np.argsort(fr_)
+                  shifted = np.interp(fs_, fr_[order], ta_r[order], left=np.nan, right=np.nan)
+                  spec = np.where(np.isfinite(shifted), 0.5 * (ta_s + shifted), ta_s)
+              else:
+                  spec = ta_s
+              items.append({"spec": spec, "w": _weight(s["exposure"], sd.m("CDELT1", 1.0)[s["row"]], r["tsys"]),
+                            "tsys": r["tsys"], "exposure": s["exposure"], "row": s["row"], "freq": fs_})
+          avg, tsys, exposure, n = _avg(items)
+          i0 = items[0]["row"]
+          return Spectrum(items[0]["freq"][:n], avg, "Ta (K)",
+                          _meta_for(sd, i0, tsys=tsys, exposure=exposure,
+                                    mode="Frequency switched (getfs%s)" % (", folded" if fold else ""),
+                                    rows=[int(r) for r in idx]),
+                          "FS %d" % scan)
+
+
+      def getnod(sd, scan, ifnum=0, plnum=0):
+          on, off = _ps_pair(sd, scan)
+          feeds = sd.uniq("FDNUM", sd.select(scan=on))
+          if len(feeds) < 2:
+              raise ValueError("Nod needs two feeds; scan %d has %d" % (on, len(feeds)))
+          f1, f2 = feeds[0], feeds[1]
+          used = np.concatenate([sd.select(scan=sc, ifnum=ifnum, plnum=plnum, fdnum=fd)
+                                 for sc in (on, off) for fd in (f1, f2)])
+          a = _ps_core(sd, sd.select(scan=on, ifnum=ifnum, plnum=plnum, fdnum=f1),
+                       sd.select(scan=off, ifnum=ifnum, plnum=plnum, fdnum=f1))
+          b = _ps_core(sd, sd.select(scan=off, ifnum=ifnum, plnum=plnum, fdnum=f2),
+                       sd.select(scan=on, ifnum=ifnum, plnum=plnum, fdnum=f2))
+          avg, tsys, exposure, n = _avg(a + b)
+          i0 = a[0]["row"]
+          return Spectrum(a[0]["freq"][:n], avg, "Ta (K)",
+                          _meta_for(sd, i0, tsys=tsys, exposure=exposure,
+                                    mode="Nod (getnod) scans %d/%d feeds %d/%d" % (on, off, f1, f2),
+                                    rows=sorted(int(r) for r in used)),
+                          "Nod %d/%d" % (on, off))
+
+
+      def average_pols(spectra):
+          items = [{"spec": s.data, "w": 1.0 / s.meta.get("tsys", 1.0) ** 2
+                    if np.isfinite(s.meta.get("tsys", np.nan)) else 1.0,
+                    "tsys": s.meta.get("tsys", np.nan), "exposure": s.meta.get("exposure", 0)}
+                   for s in spectra]
+          avg, tsys, exposure, n = _avg(items)
+          s0 = spectra[0]
+          meta = dict(s0.meta)
+          meta["rows"] = sorted(set(r for sp in spectra for r in sp.meta.get("rows", [])))
+          meta.update(tsys=tsys, exposure=exposure / max(len(spectra), 1), pol="avg", mode=meta.get("mode", "") + " + pol average")
+          return Spectrum(s0.freq[:n], avg, s0.units, meta, s0.label + " (pols avg)")
+
+
+      # =====================================================================
+      #  Spectrum processing
+      # =====================================================================
+
+      def doppler_frame(freq, vframe_ms):
+          """Shift recorded (topocentric) frequencies into the frame given by VFRAME (m/s)."""
+          if vframe_ms is None or not np.isfinite(vframe_ms) or vframe_ms == 0:
+              return freq
+          beta = vframe_ms / 1000.0 / C_KMS
+          return freq * math.sqrt((1 + beta) / (1 - beta))
+
+
+      def freq_to_vel(freq, f0, definition="radio"):
+          if not np.isfinite(f0) or f0 <= 0:
+              return np.full_like(freq, np.nan)
+          if definition == "optical":
+              return C_KMS * (f0 / freq - 1.0)
+          if definition == "relativistic":
+              return C_KMS * (f0 ** 2 - freq ** 2) / (f0 ** 2 + freq ** 2)
+          return C_KMS * (1.0 - freq / f0)
+
+
+      def smooth_boxcar(y, n):
+          n = int(n)
+          if n <= 1:
+              return y
+          k = np.ones(n)
+          good = np.isfinite(y)
+          num = np.convolve(np.where(good, y, 0.0), k, mode="same")
+          den = np.convolve(good.astype(float), k, mode="same")
+          with np.errstate(invalid="ignore", divide="ignore"):
+              return np.where(den > 0, num / den, np.nan)
+
+
+      def hanning(y):
+          k = np.array([0.25, 0.5, 0.25])
+          good = np.isfinite(y)
+          num = np.convolve(np.where(good, y, 0.0), k, mode="same")
+          den = np.convolve(good.astype(float), k, mode="same")
+          with np.errstate(invalid="ignore", divide="ignore"):
+              return np.where(den > 0, num / den, np.nan)
+
+
+      def baseline_fit(x, y, order, exclude=None, edge_pct=5.0):
+          """Polynomial baseline fitted outside 'exclude' regions [(x1,x2),...].
+          Returns (baseline, mask_used)."""
+          n = len(y)
+          mask = np.isfinite(y) & np.isfinite(x)
+          e = int(n * edge_pct / 100.0)
+          if e > 0:
+              mask[:e] = False
+              mask[n - e:] = False
+          for (a, b) in (exclude or []):
+              lo, hi = min(a, b), max(a, b)
+              mask &= ~((x >= lo) & (x <= hi))
+          if mask.sum() <= order + 1:
+              return np.zeros_like(y), mask
+          xs = x[mask]
+          xm, xr = xs.mean(), (xs.max() - xs.min()) / 2.0 or 1.0
+          coef = np.polyfit((xs - xm) / xr, y[mask], int(order))
+          return np.polyval(coef, (x - xm) / xr), mask
+
+
+      def spectrum_stats(x, y, base_mask=None, region=None):
+          st = {}
+          good = np.isfinite(y)
+          if not good.any():
+              return st
+          ref = base_mask if base_mask is not None and base_mask.any() else good
+          st["rms"] = float(np.nanstd(y[ref & good]))
+          st["mean"] = float(np.nanmean(y[good]))
+          sel = good.copy()
+          if region:
+              lo, hi = min(region), max(region)
+              sel &= (x >= lo) & (x <= hi)
+          if sel.any():
+              j = np.nanargmax(np.where(sel, y, -np.inf))
+              st["peak"] = float(y[j])
+              st["peak_x"] = float(x[j])
+              xs, ys = x[sel], y[sel]
+              order = np.argsort(xs)
+              st["area"] = float(np.trapezoid(ys[order], xs[order])) if hasattr(np, "trapezoid") \
+                  else float(np.trapz(ys[order], xs[order]))
+              if st["rms"] > 0:
+                  st["snr"] = st["peak"] / st["rms"]
+          return st
+
+
+      def bin_columns(a, nmax):
+          """Block-average the last axis down to <= nmax columns."""
+          n = a.shape[-1]
+          if n <= nmax:
+              return a, 1
+          f = int(math.ceil(n / float(nmax)))
+          m = (n // f) * f
+          b = a[..., :m].reshape(a.shape[:-1] + (m // f, f))
+          with np.errstate(invalid="ignore"):
+              return np.nanmean(b, axis=-1), f
+
+
+      # =====================================================================
+      #  Demo file writer (synthetic GBT-style SDFITS)
+      # =====================================================================
+
+      def _card(key, value=None, comment=""):
+          if value is None:
+              return ("%-8s" % key + ("  " + comment if comment else "")).ljust(80)[:80]
+          if isinstance(value, bool):
+              v = ("T" if value else "F").rjust(20)
+          elif isinstance(value, str):
+              v = ("'%s'" % value.replace("'", "''").ljust(8)).ljust(20)
+          elif isinstance(value, int):
+              v = str(value).rjust(20)
+          else:
+              v = ("%.15G" % value).rjust(20)
+          s = "%-8s= %s" % (key, v)
+          if comment:
+              s += " / " + comment
+          return s.ljust(80)[:80]
+
+
+      def _header_bytes(cards):
+          cards = list(cards) + [_card("END")]
+          raw = "".join(cards)
+          raw += " " * ((BLOCK - len(raw) % BLOCK) % BLOCK)
+          return raw.encode("ascii")
+
+
+      def write_demo_sdfits(path, nchan=1024, nint=6, seed=1):
+          """Write a synthetic GBT-like SDFITS file containing:
+             scan 1      : Track, total power with noise cal (2 pols)
+             scans 2+3   : OnOff position-switched pair, HI line in the ON scan
+             scan 4      : frequency switched (SIG T/F, +/- 2.5 MHz offset)
+          """
+          rng = np.random.default_rng(seed)
+          f0 = 1420.405751768e6
+          bw = 12.5e6
+          cdelt = -bw / nchan
+          cols = [("OBJECT", "16A", ""), ("SCAN", "1J", ""), ("DATE-OBS", "22A", ""),
+                  ("EXPOSURE", "1D", "s"), ("DURATION", "1D", "s"), ("TSYS", "1D", "K"),
+                  ("TCAL", "1E", "K"), ("CRVAL1", "1D", "Hz"), ("CRPIX1", "1D", ""),
+                  ("CDELT1", "1D", "Hz"), ("CTYPE1", "8A", ""), ("CRVAL2", "1D", "deg"),
+                  ("CRVAL3", "1D", "deg"), ("CTYPE2", "8A", ""), ("CTYPE3", "8A", ""),
+                  ("CRVAL4", "1I", ""), ("RESTFREQ", "1D", "Hz"), ("VELDEF", "8A", ""),
+                  ("VFRAME", "1D", "m/s"), ("AZIMUTH", "1D", "deg"), ("ELEVATIO", "1D", "deg"),
+                  ("LST", "1D", "s"), ("OBSMODE", "32A", ""), ("PROCSEQN", "1I", ""),
+                  ("PROCSIZE", "1I", ""), ("CAL", "1A", ""), ("SIG", "1A", ""),
+                  ("PLNUM", "1I", ""), ("IFNUM", "1I", ""), ("FDNUM", "1I", ""),
+                  ("FRONTEND", "16A", ""), ("BACKEND", "16A", ""), ("BANDWID", "1D", "Hz"),
+                  ("DATA", "%dE" % nchan, "")]
+          rows = []
+          ch = np.arange(nchan)
+          vframe = -12500.0
+          t = 0
+
+          def bandpass(pol):
+              x = (ch - nchan / 2) / (nchan / 2)
+              return (1.0 - 0.25 * x ** 2 + 0.03 * np.sin(6 * x + pol)) * (1 + 0.05 * pol)
+
+          def line(freqs, amp=2.0, vel=10.0, width=25.0):
+              fsrc = f0 * (1 - vel / C_KMS)
+              ftopo = fsrc / math.sqrt((1 + vframe / 1000 / C_KMS) / (1 - vframe / 1000 / C_KMS))
+              sig = f0 * width / C_KMS / 2.3548
+              return amp * np.exp(-0.5 * ((freqs - ftopo) / sig) ** 2)
+
+          def add(scan, obj, mode, seq, size, on_source, fs_offset=0.0, sigflag=True, nint_=nint):
+              nonlocal t
+              for i in range(nint_):
+                  for cal in (True, False):
+                      for pol in (0, 1):
+                          gain = 4.0e6 * (1 + 0.02 * pol)
+                          tsys = 20.0 + 2 * pol
+                          tcal = 1.5
+                          crval1 = f0 + fs_offset
+                          freqs = crval1 + (ch + 1 - (nchan / 2 + 1)) * cdelt
+                          sky = tsys + (line(freqs) if on_source else 0.0) + (tcal if cal else 0.0)
+                          noise = rng.normal(0, 1, nchan) * sky / math.sqrt(abs(cdelt) * 1.0)
+                          data = gain * bandpass(pol) * (sky + noise)
+                          rows.append({
+                              "OBJECT": obj, "SCAN": scan,
+                              "DATE-OBS": "2026-11-05T%02d:%02d:%02d.00" % (2 + t // 3600, (t // 60) % 60, t % 60),
+                              "EXPOSURE": 0.95, "DURATION": 1.0, "TSYS": tsys, "TCAL": tcal,
+                              "CRVAL1": crval1, "CRPIX1": nchan / 2 + 1, "CDELT1": cdelt,
+                              "CTYPE1": "FREQ-OBS", "CRVAL2": 83.82 + (0 if on_source else 1.0),
+                              "CRVAL3": -5.39, "CTYPE2": "RA", "CTYPE3": "DEC",
+                              "CRVAL4": -5 - pol, "RESTFREQ": f0, "VELDEF": "RADI-LSR",
+                              "VFRAME": vframe, "AZIMUTH": 180.0 + 0.01 * t, "ELEVATIO": 45.0 + 0.002 * t,
+                              "LST": 20000.0 + t, "OBSMODE": mode, "PROCSEQN": seq, "PROCSIZE": size,
+                              "CAL": "T" if cal else "F", "SIG": "T" if sigflag else "F",
+                              "PLNUM": pol, "IFNUM": 0, "FDNUM": 0, "FRONTEND": "Rcvr1_2",
+                              "BACKEND": "VEGAS", "BANDWID": bw, "DATA": data.astype(np.float32)})
+                  t += 1
+
+          add(1, "Orion-HI", "Track:NONE:TPWCAL", 1, 1, True)
+          add(2, "Orion-HI", "OnOff:PSWITCHON:TPWCAL", 1, 2, True)
+          add(3, "Orion-HI", "OnOff:PSWITCHOFF:TPWCAL", 2, 2, False)
+          # frequency switched: interleave SIG / REF phases per integration
+          for i in range(nint):
+              add(4, "Orion-HI", "Track:FSWITCH:FSW12", 1, 1, True, +1.25e6, True, nint_=1)
+              t -= 1
+              add(4, "Orion-HI", "Track:FSWITCH:FSW12", 1, 1, True, -1.25e6, False, nint_=1)
+
+          # build binary table
+          dt_fields, tforms = [], []
+          for name, tform, unit in cols:
+              m = _TFORM_RE.match(tform)
+              rep = int(m.group(1)) if m.group(1) else 1
+              code = m.group(2)
+              if code == "A":
+                  dt_fields.append((name, "S%d" % rep))
+              elif rep == 1:
+                  dt_fields.append((name, _TFORM_DT[code]))
+              else:
+                  dt_fields.append((name, _TFORM_DT[code], (rep,)))
+          dt = np.dtype(dt_fields)
+          arr = np.zeros(len(rows), dtype=dt)
+          for k, r in enumerate(rows):
+              for name, _, _ in cols:
+                  v = r[name]
+                  arr[k][name] = v.encode("ascii") if isinstance(v, str) else v
+          prim = [_card("SIMPLE", True, "conforms to FITS standard"), _card("BITPIX", 8),
+                  _card("NAXIS", 0), _card("EXTEND", True), _card("ORIGIN", "GBT SDFITS demo"),
+                  _card("TELESCOP", "NRAO_GBT"), _card("INSTRUME", "VEGAS"),
+                  _card("SDFITVER", "sdfits ver1.22"), _card("FITSVER", "1.9"),
+                  _card("DATE", "2026-11-05T12:00:00"),
+                  _card("COMMENT", None, "Synthetic demo file written by GBT SDFITS Viewer")]
+          ext = [_card("XTENSION", "BINTABLE", "binary table extension"), _card("BITPIX", 8),
+                 _card("NAXIS", 2), _card("NAXIS1", dt.itemsize), _card("NAXIS2", len(rows)),
+                 _card("PCOUNT", 0), _card("GCOUNT", 1), _card("TFIELDS", len(cols))]
+          for i, (name, tform, unit) in enumerate(cols, 1):
+              ext.append(_card("TTYPE%d" % i, name))
+              ext.append(_card("TFORM%d" % i, tform))
+              if unit:
+                  ext.append(_card("TUNIT%d" % i, unit))
+              if name == "DATA":
+                  ext.append(_card("TDIM%d" % i, "(%d,1,1,1)" % nchan))
+          ext += [_card("EXTNAME", "SINGLE DISH", "name of this binary table"),
+                  _card("TELESCOP", "NRAO_GBT"), _card("PROJID", "DEMO_01"),
+                  _card("OBSERVER", "Andrew Thornett"), _card("SITELONG", -79.83983),
+                  _card("SITELAT", 38.43312), _card("SITEELEV", 824.595)]
+          body = arr.tobytes()
+          body += b"\0" * ((BLOCK - len(body) % BLOCK) % BLOCK)
+          with open(path, "wb") as f:
+              f.write(_header_bytes(prim))
+              f.write(_header_bytes(ext))
+              f.write(body)
+          return path
+
+
+      # =====================================================================
+      #  Processing pipeline (shared by the GUI and the converter)
+      # =====================================================================
+
+      XUNITS = ["Velocity (km/s)", "Frequency (MHz)", "Frequency (GHz)", "Channel"]
+
+
+      def default_settings():
+          return {"hanning": False, "boxcar": 1, "base_order": -1, "edge_pct": 5.0,
+                  "exclude": [], "xunit": XUNITS[0], "veldef": "radio",
+                  "apply_vframe": True, "restfreq": None, "show_baseline": True}
+
+
+      def spectrum_xaxis(spec, s, xunit=None):
+          xunit = xunit or s["xunit"]
+          f = spec.freq
+          if s["apply_vframe"]:
+              f = doppler_frame(f, spec.meta.get("vframe", 0.0))
+          if xunit.startswith("Velocity"):
+              f0 = s["restfreq"] if s["restfreq"] else spec.meta.get("restfreq", np.nan)
+              v = freq_to_vel(f, f0, s["veldef"])
+              if np.isfinite(v).any():
+                  return v, "Velocity (km/s, %s)" % s["veldef"]
+              xunit = "Frequency (MHz)"
+          if xunit == "Frequency (MHz)":
+              return f / 1e6, "Frequency (MHz)"
+          if xunit == "Frequency (GHz)":
+              return f / 1e9, "Frequency (GHz)"
+          return np.arange(len(f), dtype=float), "Channel"
+
+
+      def process_spectrum(spec, s):
+          y = spec.data.copy()
+          if s["hanning"]:
+              y = hanning(y)
+          y = smooth_boxcar(y, s["boxcar"])
+          x, xlabel = spectrum_xaxis(spec, s)
+          base, bmask = None, None
+          if s["base_order"] >= 0:
+              base, bmask = baseline_fit(x, y, s["base_order"], s["exclude"], s["edge_pct"])
+          yplot = y - base if base is not None else y
+          region = s["exclude"][0] if s["exclude"] else None
+          return {"x": x, "xlabel": xlabel, "y": y, "base": base, "bmask": bmask,
+                  "yplot": yplot, "stats": spectrum_stats(x, yplot, bmask, region), "region": region}
+
+
+      def draw_spectrum(fig, spec, p, s):
+          fig.clear()
+          ax = fig.add_subplot(111)
+          x = p["x"]
+          ax.plot(x, p["yplot"], lw=0.8, color="C0", label=spec.label)
+          if p["base"] is not None and s["show_baseline"]:
+              ax.plot(x, p["y"], lw=0.5, color="0.6", alpha=0.7, label="before baseline")
+              ax.plot(x, p["base"], lw=1.0, color="C3", ls="--",
+                      label="baseline (order %d)" % s["base_order"])
+          for (a_, b_) in s["exclude"]:
+              ax.axvspan(a_, b_, color="C2", alpha=0.15)
+          ax.set_xlabel(p["xlabel"])
+          ax.set_ylabel(spec.units)
+          md = spec.meta
+          ax.set_title("%s  scan %s  IF%s %s  -  %s" % (md.get("object", ""), md.get("scan", ""),
+                                                        md.get("ifnum", ""), md.get("pol", ""),
+                                                        md.get("mode", "")), fontsize=9)
+          ax.grid(alpha=0.3)
+          ax.legend(fontsize=8, loc="upper right")
+          return ax
+
+
+      def processing_text(s):
+          parts = []
+          if s["hanning"]:
+              parts.append("Hanning")
+          if s["boxcar"] > 1:
+              parts.append("boxcar %d ch" % s["boxcar"])
+          if s["base_order"] >= 0:
+              parts.append("baseline order %d (edges %.0f%%, excluded %s)" % (
+                  s["base_order"], s["edge_pct"],
+                  ", ".join("%.4g..%.4g" % r for r in s["exclude"]) or "none"))
+          parts.append("frame: %s" % ("VFRAME applied" if s["apply_vframe"] else "topocentric"))
+          if s["restfreq"]:
+              parts.append("rest freq override %.6f MHz" % (s["restfreq"] / 1e6))
+          return "; ".join(parts)
+
+
+      def spectrum_info_lines(spec, p, s):
+          md = spec.meta
+          f0 = s["restfreq"] if s["restfreq"] else md.get("restfreq", np.nan)
+          st = p["stats"]
+          region = p["region"]
+          lines = ["Label      : %s" % spec.label,
+                   "Mode       : %s" % md.get("mode", ""),
+                   "Object     : %s" % md.get("object", ""),
+                   "Scan       : %s" % md.get("scan", ""),
+                   "IF/Pol/Feed: %s / %s (%s) / %s" % (md.get("ifnum", ""), md.get("plnum", ""),
+                                                      md.get("pol", ""), md.get("fdnum", "")),
+                   "Date-obs   : %s" % md.get("date", ""),
+                   "Rest freq  : %s MHz" % _fmt(f0 / 1e6, "%.6f"),
+                   "Channels   : %d  (%.3f kHz each)" % (len(spec.freq), abs(md.get("cdelt", 0)) / 1e3),
+                   "Centre f   : %s MHz" % _fmt(np.nanmean(spec.freq) / 1e6, "%.6f"),
+                   "VFRAME     : %s km/s  VELDEF %s" % (_fmt(md.get("vframe", np.nan) / 1e3, "%.3f"),
+                                                        md.get("veldef", "")),
+                   "Tsys       : %s K" % _fmt(md.get("tsys", np.nan), "%.2f"),
+                   "Exposure   : %s s" % _fmt(md.get("exposure", np.nan), "%.2f"),
+                   "Az / El    : %s / %s deg" % (_fmt(md.get("azimuth", np.nan), "%.2f"),
+                                                 _fmt(md.get("elevation", np.nan), "%.2f")),
+                   "Processing : %s" % processing_text(s),
+                   ""]
+          if st:
+              lines += ["RMS (baseline chans) : %.5g %s" % (st["rms"], spec.units),
+                        "Mean                 : %.5g" % st["mean"]]
+              if "peak" in st:
+                  lines += ["Peak%s : %.5g at x = %.5g" % (" in region" if region else "          ",
+                                                          st["peak"], st["peak_x"]),
+                            "Integral%s: %.5g %s x x-unit" % (" (region)" if region else " (all)   ",
+                                                             st["area"], spec.units)]
+              if "snr" in st:
+                  lines.append("Peak S/N             : %.1f" % st["snr"])
+          if "per_int_tsys" in md:
+              lines.append("")
+              lines.append("Tsys per integration: " + ", ".join(_fmt(t, "%.2f") for t in md["per_int_tsys"]))
+          return lines
+
+
+      WF_BANDPASS = ["Divide by median spectrum (fractional)", "Subtract median spectrum", "None (raw)"]
+      WF_XUNITS = ["Frequency (MHz)", "Channel", "Velocity (km/s)"]
+
+
+      def waterfall_data(sd, rows, bp_mode=0, xmode=WF_XUNITS[0], max_rows=1500, max_chans=2048):
+          rows = np.asarray(rows, np.int64)
+          if len(rows) == 0:
+              raise ValueError("No rows to show")
+          nch = sd.nchan(int(rows[0]))
+          rows = rows[np.array([sd.nchan(int(r)) == nch for r in rows])]
+          step = max(1, int(math.ceil(len(rows) / float(max_rows))))
+          rows = rows[::step]
+          stack = np.array([sd.spectrum(int(r)) for r in rows])
+          stack, binf = bin_columns(stack, max_chans)
+          med = np.nanmedian(stack, axis=0)
+          with np.errstate(invalid="ignore", divide="ignore"):
+              if bp_mode == 0:
+                  img, clab = stack / med - 1.0, "fractional (data/median - 1)"
+              elif bp_mode == 1:
+                  img, clab = stack - med, "counts - median"
+              else:
+                  img, clab = stack, "counts"
+          r0 = int(rows[0])
+          f = sd.freq(r0)[: stack.shape[1] * binf]
+          if binf > 1:
+              f = f.reshape(-1, binf).mean(axis=1)
+          if xmode == "Channel":
+              x, xlab = np.arange(stack.shape[1]) * float(binf), "Channel"
+          elif xmode.startswith("Velocity"):
+              x = freq_to_vel(doppler_frame(f, sd.m("VFRAME", 0.0)[r0]), sd.m("RESTFREQ")[r0])
+              xlab = "Velocity (km/s, radio)"
+              if not np.isfinite(x).any():
+                  x, xlab = f / 1e6, "Frequency (MHz)"
+          else:
+              x, xlab = f / 1e6, "Frequency (MHz)"
+          return {"img": img, "x": x, "xlabel": xlab, "step": step, "binf": binf, "rows": rows,
+                  "clabel": clab, "freq": f, "bp_mode": bp_mode}
+
+
+      def draw_waterfall(fig, w, clip=99.0, cmap="viridis", title=""):
+          fig.clear()
+          img, x = w["img"], w["x"]
+          finite = img[np.isfinite(img)]
+          lo, hi = (np.percentile(finite, [100 - clip, clip]) if finite.size else (0, 1))
+          ax = fig.add_subplot(111)
+          im = ax.imshow(img, aspect="auto", origin="lower", interpolation="nearest",
+                         extent=[x[0], x[-1], 0, len(w["rows"])], vmin=lo, vmax=hi, cmap=cmap)
+          ax.set_xlabel(w["xlabel"])
+          ax.set_ylabel("Row in filtered set" + (" (every %d)" % w["step"] if w["step"] > 1 else ""))
+          ax.set_title("%s - %d rows%s" % (title, len(w["rows"]),
+                                           ", %d-chan bins" % w["binf"] if w["binf"] > 1 else ""), fontsize=9)
+          fig.colorbar(im, ax=ax, label=w["clabel"])
+          return ax
+
+
+      # =====================================================================
+      #  Converter: FITS / PNG / JPG / BMP + metadata CSV
+      # =====================================================================
+
+      IMAGE_FORMATS = ["FITS", "PNG", "JPG", "BMP"]
+
+
+      def _safe_str(v, n=68):
+          return str(v).replace("\n", " ")[:n]
+
+
+      def write_fits_image(path, data, cards):
+          """Write a simple FITS image (BITPIX=-32). data: 1-D or 2-D array."""
+          data = np.asarray(data, dtype=">f4")
+          shape = data.shape[::-1]          # FITS axis order
+          hdr = [_card("SIMPLE", True, "conforms to FITS standard"),
+                 _card("BITPIX", -32, "IEEE single precision"),
+                 _card("NAXIS", len(shape))]
+          for k, n in enumerate(shape, 1):
+              hdr.append(_card("NAXIS%d" % k, int(n)))
+          for c in cards:
+              hdr.append(c)
+          body = data.tobytes()
+          body += b"\0" * ((BLOCK - len(body) % BLOCK) % BLOCK)
+          with open(path, "wb") as f:
+              f.write(_header_bytes(hdr))
+              f.write(body)
+          return path
+
+
+      def _copy_header_cards(sd, i):
+          """Useful keywords for an output header, taken from row i and the file headers."""
+          cards = []
+          h0 = sd.fits.hdus[0].header
+          ht = sd.tables[int(sd.tab_idx[i])].header
+          for key in ("TELESCOP", "INSTRUME", "OBSERVER", "PROJID", "SITELONG", "SITELAT", "SITEELEV"):
+              v = h0.get(key, ht.get(key, None))
+              if v is not None and v != "":
+                  cards.append(_card(key, v if not isinstance(v, str) else _safe_str(v)))
+          for key in ("OBJECT", "DATE-OBS", "OBSMODE", "FRONTEND", "BACKEND", "VELDEF", "SAMPLER"):
+              if sd.has(key):
+                  cards.append(_card(key, _safe_str(sd.meta[key][i])))
+          for key in ("SCAN", "PLNUM", "IFNUM", "FDNUM", "PROCSEQN"):
+              v = sd.m(key)[i]
+              if np.isfinite(v):
+                  cards.append(_card(key, int(v)))
+          for key in ("AZIMUTH", "ELEVATIO", "LST", "BANDWID", "TCAL", "VFRAME", "CRVAL2", "CRVAL3"):
+              v = sd.m(key)[i]
+              if np.isfinite(v):
+                  cards.append(_card(key, float(v)))
+          for key in ("CTYPE2", "CTYPE3"):
+              if sd.has(key):
+                  cards.append(_card("SRCCTYP" + key[-1], _safe_str(sd.meta[key][i]), "coordinate type of CRVAL" + key[-1]))
+          return cards
+
+
+      def fits_cards_for_spectrum(sd, spec, p, s):
+          md = spec.meta
+          f = spec.freq
+          if s["apply_vframe"]:
+              f = doppler_frame(f, md.get("vframe", 0.0))
+          cdelt = (f[-1] - f[0]) / (len(f) - 1) if len(f) > 1 else 1.0
+          f0 = s["restfreq"] if s["restfreq"] else md.get("restfreq", np.nan)
+          veldef = str(md.get("veldef", ""))
+          specsys = "TOPOCENT"
+          if s["apply_vframe"]:
+              for tag, ss in (("LSR", "LSRK"), ("HEL", "BARYCENT"), ("BAR", "BARYCENT"), ("GAL", "GALACTOC")):
+                  if tag in veldef.upper():
+                      specsys = ss
+          i0 = int(md["rows"][0]) if md.get("rows") else 0
+          cards = [_card("BUNIT", "K" if spec.units.startswith("Ta") else "counts",
+                         _safe_str(spec.units, 40)),
+                   _card("CTYPE1", "FREQ"), _card("CUNIT1", "Hz"),
+                   _card("CRPIX1", 1.0), _card("CRVAL1", float(f[0])), _card("CDELT1", float(cdelt)),
+                   _card("SPECSYS", specsys, "frame of the frequency axis")]
+          if np.isfinite(f0):
+              cards.append(_card("RESTFRQ", float(f0), "rest frequency (Hz)"))
+          cards += _copy_header_cards(sd, i0)
+          for key, val in (("TSYS", md.get("tsys")), ("EXPOSURE", md.get("exposure"))):
+              if val is not None and np.isfinite(val):
+                  cards.append(_card(key, float(val)))
+          st = p["stats"]
+          if st:
+              cards.append(_card("RMS", float(st["rms"]), "rms of baseline channels"))
+              if "peak" in st:
+                  cards.append(_card("PEAK", float(st["peak"])))
+                  cards.append(_card("PEAKX", float(st["peak_x"]), _safe_str(p["xlabel"], 45)))
+          cards.append(_card("ORIGIN", "GBT SDFITS Viewer %s BETA" % VERSION))
+          cards.append(_card("SOURCEF", _safe_str(sd.name), "source SDFITS file"))
+          cards.append(_card("NSRCROWS", len(md.get("rows", [])), "SDFITS rows used (see CSV)"))
+          for text in (spec.label, md.get("mode", ""), processing_text(s)):
+              for k in range(0, len(str(text)), 70):
+                  cards.append(_card("HISTORY", None, str(text)[k:k + 70]))
+          return cards
+
+
+      def fits_cards_for_waterfall(sd, w):
+          f = w["freq"]
+          cdelt = (f[-1] - f[0]) / (len(f) - 1) if len(f) > 1 else 1.0
+          i0 = int(w["rows"][0])
+          cards = [_card("BUNIT", _safe_str(w["clabel"], 40)),
+                   _card("CTYPE1", "FREQ"), _card("CUNIT1", "Hz"), _card("CRPIX1", 1.0),
+                   _card("CRVAL1", float(f[0])), _card("CDELT1", float(cdelt)),
+                   _card("SPECSYS", "TOPOCENT"),
+                   _card("CTYPE2", "ROW", "index into row list in the CSV"),
+                   _card("CRPIX2", 1.0), _card("CRVAL2", 0.0), _card("CDELT2", 1.0),
+                   _card("CHANBIN", int(w["binf"]), "channels averaged per pixel"),
+                   _card("ROWSTEP", int(w["step"]), "every Nth filtered row kept")]
+          rf = sd.m("RESTFREQ")[i0]
+          if np.isfinite(rf):
+              cards.append(_card("RESTFRQ", float(rf)))
+          base = _copy_header_cards(sd, i0)
+          cards += [c for c in base if not c.startswith(("CRVAL2", "CRVAL3"))]
+          cards.append(_card("ORIGIN", "GBT SDFITS Viewer %s BETA" % VERSION))
+          cards.append(_card("SOURCEF", _safe_str(sd.name), "source SDFITS file"))
+          cards.append(_card("HISTORY", None, "Waterfall: " + WF_BANDPASS[w["bp_mode"]]))
+          return cards
+
+
+      def save_figure(fig, path, dpi=150):
+          """Save a matplotlib figure as PNG / JPG / BMP (BMP and JPG via Pillow or Qt)."""
+          import io
+          ext = os.path.splitext(path)[1].lower()
+          buf = io.BytesIO()
+          fig.savefig(buf, format="png", dpi=dpi, facecolor="white")
+          png = buf.getvalue()
+          if ext == ".png":
+              with open(path, "wb") as fh:
+                  fh.write(png)
+              return path
+          fmt = {".jpg": "JPEG", ".jpeg": "JPEG", ".bmp": "BMP"}[ext]
+          try:
+              from PIL import Image
+              im = Image.open(io.BytesIO(png)).convert("RGB")
+              im.save(path, fmt, **({"quality": 92} if fmt == "JPEG" else {}))
+              return path
+          except ImportError:
+              pass
+          if _HAVE_QT:
+              qi = QtGui.QImage.fromData(png, "PNG")
+              if qi.save(path, fmt, 92 if fmt == "JPEG" else -1):
+                  return path
+          raise RuntimeError("Cannot write %s: install Pillow (conda install pillow)" % fmt)
+
+
+      def _cell(v):
+          if isinstance(v, (bool, np.bool_)):
+              return "T" if v else "F"
+          if isinstance(v, np.float32):
+              return "" if not np.isfinite(v) else "%.8g" % v
+          if isinstance(v, (float, np.floating)):
+              return "" if not np.isfinite(v) else "%.15g" % v
+          if isinstance(v, np.ndarray):
+              flat = v.ravel()
+              if flat.size <= 16:
+                  return ";".join(_cell(x) for x in flat)
+              return "array[%d]" % flat.size
+          return str(v)
+
+
+      def metadata_table(sd, rows):
+          """Every non-DATA column for the given rows, plus derived columns.
+          Returns (column_names, list_of_rows)."""
+          rows = np.asarray(sorted(set(int(r) for r in rows)), np.int64)
+          names = []
+          for t in sd.tables:
+              for c in t.columns:
+                  if c["name"].upper() != "DATA" and c["name"] not in names:
+                      names.append(c["name"])
+          header = ["SDFITS_ROW", "HDU", "TABLE_ROW"] + names + ["INT_DERIVED", "POL_LABEL",
+                                                                 "NCHAN", "FREQ_FIRST_HZ", "FREQ_LAST_HZ"]
+          out = []
+          for k, t in enumerate(sd.tables):
+              sel = rows[sd.tab_idx[rows] == k]
+              if len(sel) == 0:
+                  continue
+              trow = sd.row_idx[sel]
+              cols = {}
+              for n in names:
+                  if t.has(n):
+                      try:
+                          cols[n] = t.column(n, rows=trow)
+                      except Exception as e:
+                          cols[n] = ["<%s>" % e] * len(sel)
+              for j, i in enumerate(sel):
+                  f = sd.freq(int(i))
+                  line = [str(int(i)), str(t.index), str(int(trow[j]))]
+                  line += [_cell(cols[n][j]) if n in cols else "" for n in names]
+                  line += [str(int(sd.meta["INT"][i])), str(sd.meta["POL"][i]), str(len(f)),
+                           "%.15g" % f[0], "%.15g" % f[-1]]
+                  out.append(line)
+          return header, out
+
+
+      def _hdr_line(key, val, com):
+          if val is None:
+              return "# %-8s %s\n" % (key, com)
+          if isinstance(val, bool):
+              val = "T" if val else "F"
+          return "# %-8s = %s%s\n" % (key, val, (" / " + com) if com else "")
+
+
+      def write_metadata_csv(path, sd, rows, info_lines=()):
+          import csv
+          header, table = metadata_table(sd, rows)
+          with open(path, "w", newline="", encoding="utf-8") as fh:
+              fh.write("# GBT SDFITS Viewer " + VERSION + " BETA - metadata extracted from %s\n" % sd.name)
+              for line in info_lines:
+                  fh.write("# %s\n" % line)
+              fh.write("# ---- Primary header ----\n")
+              for key, val, com in sd.fits.hdus[0].header.items:
+                  if key and key != "END":
+                      fh.write(_hdr_line(key, val, com))
+              for t in sd.tables:
+                  fh.write("# ---- HDU %d (%s) header ----\n" % (t.index, t.name))
+                  for key, val, com in t.header.items:
+                      if key and not re.match(r"^T(TYPE|FORM|UNIT|DIM|SCAL|ZERO|NULL|DISP)\d+$", key):
+                          fh.write(_hdr_line(key, val, com))
+                  units = ["%s [%s]" % (c["name"], c["unit"]) for c in t.columns if c["unit"]]
+                  if units:
+                      fh.write("# Column units: %s\n" % ", ".join(units))
+              fh.write("# ---- One line per SDFITS row used (%d rows) ----\n" % len(table))
+              w = csv.writer(fh)
+              w.writerow(header)
+              w.writerows(table)
+          return path
+
+
+      def write_spectrum_values_csv(path, spec, p, s):
+          f = spec.freq
+          ff = doppler_frame(f, spec.meta.get("vframe", 0.0)) if s["apply_vframe"] else f
+          f0 = s["restfreq"] if s["restfreq"] else spec.meta.get("restfreq", np.nan)
+          v = freq_to_vel(ff, f0, s["veldef"])
+          with open(path, "w") as fh:
+              fh.write("# %s | %s | units %s | %s\n" % (spec.label, spec.meta.get("mode", ""), spec.units,
+                                                        processing_text(s)))
+              fh.write("channel,freq_topo_MHz,freq_frame_MHz,velocity_kms,value,value_before_baseline\n")
+              for k in range(len(f)):
+                  fh.write("%d,%.6f,%.6f,%.4f,%.6g,%.6g\n" % (k, f[k] / 1e6, ff[k] / 1e6, v[k],
+                                                              p["yplot"][k], p["y"][k]))
+          return path
+
+
+      def _new_figure(size=(11, 6)):
+          from matplotlib.figure import Figure
+          from matplotlib.backends.backend_agg import FigureCanvasAgg
+          fig = Figure(figsize=size, tight_layout=True)
+          FigureCanvasAgg(fig)
+          return fig
+
+
+      RAW_HELP = [
+          "HOW TO REPROCESS (GBTIDL conventions, as used by this program):",
+          "  Each data column is one SDFITS row: raw spectrometer counts, one value per channel.",
+          "  Frequency of channel k (0-based) = CRVAL1 + (k + 1 - CRPIX1) * CDELT1  [Hz, as recorded]",
+          "  Total power for one integration: TP = (cal_on + cal_off) / 2",
+          "  System temperature: Tsys = TCAL * mean(cal_off) / mean(cal_on - cal_off) + TCAL/2",
+          "      (means over the inner 80% of channels)",
+          "  Position switched:  Ta = Tsys_ref * (TP_sig - TP_ref) / TP_ref   (sig = ON scan, ref = OFF scan)",
+          "  Frequency switched: as position switched with sig = SIG T rows, ref = SIG F rows;",
+          "      folding shifts the inverted ref result onto the sig frequency axis and averages.",
+          "  Integrations are averaged with weights EXPOSURE * |CDELT1| / Tsys^2.",
+      ]
+
+
+      def write_rawdata_csv(path, sd, rows, spec=None, p=None, product=""):
+          """Every channel of every SDFITS row used, plus (for spectra) the calibrated
+          result and the plotted values, so the plot can be rebuilt independently."""
+          rows = np.asarray(sorted(set(int(r) for r in rows)), np.int64)
+          if len(rows) == 0:
+              raise ValueError("No SDFITS rows recorded for this product")
+          nmax = max(sd.nchan(int(r)) for r in rows)
+          axes, axis_of = [], []
+          for r in rows:
+              key = (sd.m("CRVAL1", 0.0)[r], sd.m("CDELT1", 1.0)[r], sd.m("CRPIX1", 1.0)[r], sd.nchan(int(r)))
+              if key not in axes:
+                  axes.append(key)
+              axis_of.append(axes.index(key) + 1)
+          cols, names = [np.arange(nmax, dtype=float)], ["channel"]
+          for k, key in enumerate(axes, 1):
+              f = np.full(nmax, np.nan)
+              i = int(rows[axis_of.index(k)])
+              f[:key[3]] = sd.freq(i) / 1e6
+              cols.append(f)
+              names.append("freq_MHz_axis%d" % k)
+          descr = []
+          for j, r in enumerate(rows):
+              d = np.full(nmax, np.nan)
+              x = sd.spectrum(int(r))
+              d[:len(x)] = x
+              cols.append(d)
+              cal = "T" if sd.meta["CAL_B"][r] else "F"
+              sig = "T" if sd.meta["SIG_B"][r] else "F"
+              name = "row%d_scan%d_int%d_%s_cal%s_sig%s" % (r, sd.meta["SCAN"][r], sd.meta["INT"][r],
+                                                            safe_name(sd.meta["POL"][r]), cal, sig)
+              names.append(name)
+              descr.append("  %-40s axis%d IF%d feed%d EXPOSURE=%s TCAL=%s TSYS=%s CRVAL1=%s CDELT1=%s CRPIX1=%s" % (
+                  name, axis_of[j], sd.meta["IFNUM"][r], sd.meta["FDNUM"][r],
+                  _cell(sd.m("EXPOSURE")[r]), _cell(sd.m("TCAL")[r]), _cell(sd.m("TSYS")[r]),
+                  _cell(sd.m("CRVAL1")[r]), _cell(sd.m("CDELT1")[r]), _cell(sd.m("CRPIX1")[r])))
+          if spec is not None:
+              n = len(spec.data)
+              for nm, arr in (("result_calibrated_%s" % safe_name(spec.units), spec.data),
+                              ("result_after_smoothing", p["y"] if p else None),
+                              ("result_plotted", p["yplot"] if p else None),
+                              ("result_x_%s" % safe_name(p["xlabel"]) if p else "result_x", p["x"] if p else None)):
+                  if arr is None:
+                      continue
+                  c = np.full(nmax, np.nan)
+                  c[:min(n, nmax)] = np.asarray(arr)[:min(n, nmax)]
+                  cols.append(c)
+                  names.append(nm)
+          data = np.column_stack(cols)
+          with open(path, "w", newline="") as fh:
+              fh.write("# GBT SDFITS Viewer " + VERSION + " BETA - raw telescope data used for: %s\n" % product)
+              fh.write("# Source SDFITS file: %s   (%d rows, up to %d channels)\n" % (sd.name, len(rows), nmax))
+              if spec is not None:
+                  fh.write("# Result: %s | %s | units %s\n" % (spec.label, spec.meta.get("mode", ""), spec.units))
+              fh.write("# Data columns (full row metadata is in the CSV without the _rawdata suffix):\n")
+              for line in descr:
+                  fh.write("#%s\n" % line)
+              for line in RAW_HELP:
+                  fh.write("# %s\n" % line)
+              fh.write("# Empty cells = channel not present or blanked (NaN) in the source data\n")
+              fh.write(",".join(names) + "\n")
+              for line in data:
+                  fh.write(",".join("" if not np.isfinite(v) else "%.9g" % v for v in line) + "\n")
+          return path
+
+
+      def export_spectrum(base, formats, sd, spec, s, values_csv=False, dpi=150, fig=None, raw_csv=True):
+          """Write <base>.fits/.png/.jpg/.bmp + <base>.csv (+ <base>_spectrum.csv)."""
+          p = process_spectrum(spec, s)
+          written = []
+          fmts = [f.upper() for f in formats]
+          if "FITS" in fmts:
+              written.append(write_fits_image(base + ".fits", p["yplot"], fits_cards_for_spectrum(sd, spec, p, s)))
+          img = [f for f in fmts if f in ("PNG", "JPG", "BMP")]
+          if img:
+              if fig is None:
+                  fig = _new_figure()
+              draw_spectrum(fig, spec, p, s)
+              for f in img:
+                  written.append(save_figure(fig, base + "." + f.lower(), dpi))
+          info = ["Product: spectrum - %s" % spec.label, "Mode: %s" % spec.meta.get("mode", ""),
+                  "Processing: %s" % processing_text(s), "Units: %s" % spec.units] + \
+                 ["Result " + l for l in spectrum_info_lines(spec, p, s)[14:] if l.strip()]
+          written.append(write_metadata_csv(base + ".csv", sd, spec.meta.get("rows", []), info))
+          if values_csv:
+              written.append(write_spectrum_values_csv(base + "_spectrum.csv", spec, p, s))
+          if raw_csv:
+              written.append(write_rawdata_csv(base + "_rawdata.csv", sd, spec.meta.get("rows", []), spec, p,
+                                               "spectrum - %s" % spec.label))
+          return written
+
+
+      def export_waterfall(base, formats, sd, rows, bp_mode=0, xmode=WF_XUNITS[0], clip=99.0,
+                           cmap="viridis", dpi=150, values_csv=False, raw_csv=True):
+          fmts = [f.upper() for f in formats]
+          written = []
+          if "FITS" in fmts:
+              wf = waterfall_data(sd, rows, bp_mode, "Frequency (MHz)", max_rows=4096, max_chans=8192)
+              written.append(write_fits_image(base + ".fits", wf["img"], fits_cards_for_waterfall(sd, wf)))
+          w = waterfall_data(sd, rows, bp_mode, xmode)
+          img = [f for f in fmts if f in ("PNG", "JPG", "BMP")]
+          if img:
+              fig = _new_figure((11, 7))
+              draw_waterfall(fig, w, clip, cmap, sd.name)
+              for f in img:
+                  written.append(save_figure(fig, base + "." + f.lower(), dpi))
+          used = w["rows"]
+          info = ["Product: waterfall of %d rows (every %d of the filtered rows)" % (len(used), w["step"]),
+                  "Bandpass: %s" % WF_BANDPASS[bp_mode],
+                  "Image rows follow the order of the table below"]
+          written.append(write_metadata_csv(base + ".csv", sd, used, info))
+          if values_csv:
+              with open(base + "_spectrum.csv", "w") as fh:
+                  fh.write("# waterfall pixel values, rows = SDFITS rows, columns = %s\n" % w["xlabel"])
+                  fh.write("sdfits_row," + ",".join("%.6f" % v for v in w["x"]) + "\n")
+                  for r, line in zip(w["rows"], w["img"]):
+                      fh.write("%d," % r + ",".join("%.6g" % v for v in line) + "\n")
+              written.append(base + "_spectrum.csv")
+          if raw_csv:
+              written.append(write_rawdata_csv(base + "_rawdata.csv", sd, used, None, None,
+                                               "waterfall of %d rows (before binning and bandpass removal)" % len(used)))
+          return written
+
+
+      def auto_calibrate(sd, scan, ifnum, plnum, fdnum, fold=True):
+          """Choose gettp / getps / getfs / getnod from OBSMODE. Returns (Spectrum or None, note)."""
+          i0 = np.nonzero(sd.meta["SCAN"] == scan)[0][0]
+          mode = str(sd.m("OBSMODE", "")[i0]).upper()
+          seq = sd.m("PROCSEQN")[i0]
+          if "PSWITCH" in mode or mode.startswith(("ONOFF", "OFFON")):
+              if np.isfinite(seq) and seq > 1:
+                  return None, "scan %d is the second half of a position-switched pair - included with scan %d" % (
+                      scan, scan - int(seq) + 1)
+              return getps(sd, scan, ifnum, plnum, fdnum), "getps"
+          if "NOD" in mode:
+              if np.isfinite(seq) and seq > 1:
+                  return None, "scan %d is the second half of a nod pair" % scan
+              return getnod(sd, scan, ifnum, plnum), "getnod"
+          if "FSWITCH" in mode or (sd.meta["SIG_B"][sd.meta["SCAN"] == scan].any()
+                                   and (~sd.meta["SIG_B"][sd.meta["SCAN"] == scan]).any()):
+              return getfs(sd, scan, ifnum, plnum, fdnum, fold), "getfs"
+          return gettp(sd, scan, ifnum, plnum, fdnum), "gettp"
+
+
+      def safe_name(text):
+          return re.sub(r"[^A-Za-z0-9._+-]+", "_", str(text)).strip("_") or "out"
+
+
+      # =====================================================================
+      #  GUI
+      # =====================================================================
+
+      try:
+          from PyQt5 import QtCore, QtGui, QtWidgets
+          _HAVE_QT = True
+      except Exception:  # pragma: no cover - headless use
+          _HAVE_QT = False
+
+
+      if _HAVE_QT:
+
+          TABLE_COLS = [("Row", None), ("Scan", "SCAN"), ("Int", "INT"), ("Object", "OBJECT"),
+                        ("Mode", "OBSMODE"), ("Seq", "PROCSEQN"), ("IF", "IFNUM"), ("Pol", "POL"),
+                        ("Feed", "FDNUM"), ("Cal", "CAL_B"), ("Sig", "SIG_B"),
+                        ("Freq MHz", "CRVAL1"), ("Exp s", "EXPOSURE"), ("Tsys", "TSYS"),
+                        ("El", "ELEVATIO"), ("Date-obs", "DATE-OBS")]
+
+          class RowModel(QtCore.QAbstractTableModel):
+              def __init__(self, parent=None):
+                  super().__init__(parent)
+                  self.sd = None
+                  self.rows = np.zeros(0, np.int64)
+
+              def set_data(self, sd, rows):
+                  self.beginResetModel()
+                  self.sd = sd
+                  self.rows = np.asarray(rows, np.int64)
+                  self.endResetModel()
+
+              def rowCount(self, parent=QtCore.QModelIndex()):
+                  return 0 if parent.isValid() else len(self.rows)
+
+              def columnCount(self, parent=QtCore.QModelIndex()):
+                  return len(TABLE_COLS)
+
+              def headerData(self, section, orientation, role=QtCore.Qt.DisplayRole):
+                  if role == QtCore.Qt.DisplayRole and orientation == QtCore.Qt.Horizontal:
+                      return TABLE_COLS[section][0]
+                  return None
+
+              def data(self, index, role=QtCore.Qt.DisplayRole):
+                  if role != QtCore.Qt.DisplayRole or self.sd is None:
+                      return None
+                  i = int(self.rows[index.row()])
+                  name, key = TABLE_COLS[index.column()]
+                  if key is None:
+                      return str(i)
+                  if key not in self.sd.meta:
+                      return ""
+                  v = self.sd.meta[key][i]
+                  if key in ("CAL_B", "SIG_B"):
+                      return "T" if v else "F"
+                  if key == "CRVAL1":
+                      return _fmt(v / 1e6, "%.4f")
+                  if key in ("EXPOSURE", "TSYS", "ELEVATIO"):
+                      return _fmt(v, "%.2f")
+                  if isinstance(v, (float, np.floating)):
+                      return _fmt_int(v)
+                  return str(v)
+
+          class MplPanel(QtWidgets.QWidget):
+              def __init__(self, parent=None, nrows=1, sharex=False):
+                  super().__init__(parent)
+                  from matplotlib.figure import Figure
+                  from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg, NavigationToolbar2QT
+                  self.fig = Figure(figsize=(8, 5), tight_layout=True)
+                  self.canvas = FigureCanvasQTAgg(self.fig)
+                  self.toolbar = NavigationToolbar2QT(self.canvas, self)
+                  lay = QtWidgets.QVBoxLayout(self)
+                  lay.setContentsMargins(0, 0, 0, 0)
+                  lay.addWidget(self.toolbar)
+                  lay.addWidget(self.canvas, 1)
+
+          class SDFITSViewer(QtWidgets.QWidget):
+              """Main viewer widget (embedded in the GRC Qt top block)."""
+
+              def __init__(self, parent=None, initial_file=""):
+                  super().__init__(parent)
+                  self.sd = None
+                  self.filtered = np.zeros(0, np.int64)
+                  self.current = None      # processed Spectrum (after baseline etc.)
+                  self.current_x = None
+                  self.exclude = []        # baseline exclusion regions in current x units
+                  self._pending_click = None
+                  self._build_ui()
+                  self.setAcceptDrops(True)
+                  if initial_file:
+                      QtCore.QTimer.singleShot(200, lambda: self.open_file(initial_file))
+
+              # ------------------------------------------------------------ UI
+              def _build_ui(self):
+                  outer = QtWidgets.QVBoxLayout(self)
+                  bar = QtWidgets.QHBoxLayout()
+                  b_open = QtWidgets.QPushButton("Open SDFITS...")
+                  b_open.clicked.connect(self.choose_file)
+                  b_demo = QtWidgets.QPushButton("Make demo file...")
+                  b_demo.clicked.connect(self.make_demo)
+                  b_csv = QtWidgets.QPushButton("Export spectrum CSV...")
+                  b_csv.clicked.connect(self.export_csv)
+                  b_sum = QtWidgets.QPushButton("Export summary CSV...")
+                  b_sum.clicked.connect(self.export_summary)
+                  self.lbl_file = QtWidgets.QLabel("GBT SDFITS Viewer %s BETA (%s) - no file loaded. Open a GBT SDFITS file (or drag one here)" % (VERSION, RELEASE_DDMMYY))
+                  self.lbl_file.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+                  for w in (b_open, b_demo, b_csv, b_sum):
+                      bar.addWidget(w)
+                  bar.addWidget(self.lbl_file, 1)
+                  outer.addLayout(bar)
+
+                  split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+                  outer.addWidget(split, 1)
+
+                  # ---- left: filters + row table
+                  left = QtWidgets.QWidget()
+                  ll = QtWidgets.QVBoxLayout(left)
+                  ll.setContentsMargins(0, 0, 0, 0)
+                  fbox = QtWidgets.QGroupBox("Row filter")
+                  fl = QtWidgets.QGridLayout(fbox)
+                  self.cb = {}
+                  for k, (label, key) in enumerate([("Scan", "SCAN"), ("Object", "OBJECT"),
+                                                    ("IF", "IFNUM"), ("Pol", "PLNUM"),
+                                                    ("Feed", "FDNUM"), ("Cal", "CAL_B"),
+                                                    ("Sig", "SIG_B")]):
+                      c = QtWidgets.QComboBox()
+                      c.addItem("All")
+                      c.currentIndexChanged.connect(self.apply_filter)
+                      self.cb[key] = c
+                      fl.addWidget(QtWidgets.QLabel(label), k // 2, (k % 2) * 2)
+                      fl.addWidget(c, k // 2, (k % 2) * 2 + 1)
+                  ll.addWidget(fbox)
+                  self.lbl_rows = QtWidgets.QLabel("")
+                  ll.addWidget(self.lbl_rows)
+                  self.table = QtWidgets.QTableView()
+                  self.model = RowModel(self)
+                  self.table.setModel(self.model)
+                  self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+                  self.table.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+                  self.table.verticalHeader().setVisible(False)
+                  self.table.verticalHeader().setDefaultSectionSize(20)
+                  self.table.selectionModel().selectionChanged.connect(self.on_selection)
+                  ll.addWidget(self.table, 1)
+                  hint = QtWidgets.QLabel("Click a row to plot it; Shift/Ctrl-click several rows "
+                                          "to plot their weighted average.")
+                  hint.setWordWrap(True)
+                  ll.addWidget(hint)
+                  split.addWidget(left)
+
+                  # ---- right: tabs
+                  self.tabs = QtWidgets.QTabWidget()
+                  split.addWidget(self.tabs)
+                  split.setSizes([520, 980])
+                  self._build_spectrum_tab()
+                  self._build_waterfall_tab()
+                  self._build_timeseries_tab()
+                  self._build_rowdata_tab()
+                  self._build_summary_tab()
+                  self._build_header_tab()
+                  self._build_convert_tab()
+                  self._build_about_tab()
+                  self.tabs.currentChanged.connect(self.on_tab)
+
+              def _build_spectrum_tab(self):
+                  w = QtWidgets.QWidget()
+                  lay = QtWidgets.QHBoxLayout(w)
+                  self.spec_plot = MplPanel()
+                  lay.addWidget(self.spec_plot, 1)
+                  ctrl = QtWidgets.QWidget()
+                  ctrl.setMaximumWidth(330)
+                  cl = QtWidgets.QVBoxLayout(ctrl)
+
+                  g1 = QtWidgets.QGroupBox("Source of spectrum")
+                  f1 = QtWidgets.QFormLayout(g1)
+                  self.mode = QtWidgets.QComboBox()
+                  self.mode.addItems(["Selected row(s), raw", "Total power (gettp)",
+                                      "Position switched (getps)", "Frequency switched (getfs)",
+                                      "Nod (getnod)"])
+                  self.cal_scan = QtWidgets.QComboBox()
+                  self.cal_if = QtWidgets.QComboBox()
+                  self.cal_pol = QtWidgets.QComboBox()
+                  self.cal_feed = QtWidgets.QComboBox()
+                  self.chk_fold = QtWidgets.QCheckBox("Fold FS spectrum")
+                  self.chk_fold.setChecked(True)
+                  f1.addRow("Mode", self.mode)
+                  f1.addRow("Scan", self.cal_scan)
+                  f1.addRow("IF", self.cal_if)
+                  f1.addRow("Pol", self.cal_pol)
+                  f1.addRow("Feed", self.cal_feed)
+                  f1.addRow(self.chk_fold)
+                  b_cal = QtWidgets.QPushButton("Calibrate / plot")
+                  b_cal.clicked.connect(self.compute)
+                  f1.addRow(b_cal)
+                  cl.addWidget(g1)
+
+                  g2 = QtWidgets.QGroupBox("Axis")
+                  f2 = QtWidgets.QFormLayout(g2)
+                  self.xunit = QtWidgets.QComboBox()
+                  self.xunit.addItems(XUNITS)
+                  self.veldef = QtWidgets.QComboBox()
+                  self.veldef.addItems(["radio", "optical", "relativistic"])
+                  self.frame = QtWidgets.QComboBox()
+                  self.frame.addItems(["File frame (VFRAME applied)", "Topocentric (as recorded)"])
+                  self.restf = QtWidgets.QLineEdit()
+                  self.restf.setPlaceholderText("from file (MHz)")
+                  f2.addRow("X axis", self.xunit)
+                  f2.addRow("Velocity def", self.veldef)
+                  f2.addRow("Frame", self.frame)
+                  f2.addRow("Rest freq MHz", self.restf)
+                  for c in (self.xunit, self.veldef, self.frame):
+                      c.currentIndexChanged.connect(self.reprocess)
+                  self.restf.editingFinished.connect(self.reprocess)
+                  cl.addWidget(g2)
+
+                  g3 = QtWidgets.QGroupBox("Processing")
+                  f3 = QtWidgets.QFormLayout(g3)
+                  self.chk_polavg = QtWidgets.QCheckBox("Average polarisations (calibrated modes)")
+                  self.sp_smooth = QtWidgets.QSpinBox()
+                  self.sp_smooth.setRange(1, 512)
+                  self.chk_hann = QtWidgets.QCheckBox("Hanning smooth")
+                  self.sp_base = QtWidgets.QSpinBox()
+                  self.sp_base.setRange(-1, 15)
+                  self.sp_base.setValue(-1)
+                  self.sp_base.setSpecialValueText("off")
+                  self.sp_edge = QtWidgets.QDoubleSpinBox()
+                  self.sp_edge.setRange(0, 45)
+                  self.sp_edge.setValue(5)
+                  self.sp_edge.setSuffix(" %")
+                  self.chk_showbase = QtWidgets.QCheckBox("Show fitted baseline")
+                  self.chk_showbase.setChecked(True)
+                  f3.addRow(self.chk_polavg)
+                  f3.addRow("Boxcar (chans)", self.sp_smooth)
+                  f3.addRow(self.chk_hann)
+                  f3.addRow("Baseline order", self.sp_base)
+                  f3.addRow("Drop edges", self.sp_edge)
+                  f3.addRow(self.chk_showbase)
+                  for wdg in (self.sp_smooth, self.sp_base, self.sp_edge):
+                      wdg.valueChanged.connect(self.reprocess)
+                  for wdg in (self.chk_hann, self.chk_showbase):
+                      wdg.toggled.connect(self.reprocess)
+                  self.chk_polavg.toggled.connect(self.compute)
+                  hb = QtWidgets.QHBoxLayout()
+                  self.b_region = QtWidgets.QPushButton("Mark line region")
+                  self.b_region.setToolTip("Click twice on the plot to mark a region excluded "
+                                           "from the baseline fit (and used for line statistics)")
+                  self.b_region.clicked.connect(self.start_region)
+                  b_clear = QtWidgets.QPushButton("Clear")
+                  b_clear.clicked.connect(self.clear_regions)
+                  hb.addWidget(self.b_region)
+                  hb.addWidget(b_clear)
+                  f3.addRow(hb)
+                  cl.addWidget(g3)
+
+                  self.stats = QtWidgets.QPlainTextEdit()
+                  self.stats.setReadOnly(True)
+                  self.stats.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont))
+                  cl.addWidget(QtWidgets.QLabel("Spectrum information"))
+                  cl.addWidget(self.stats, 1)
+                  lay.addWidget(ctrl)
+                  self.tabs.addTab(w, "Spectrum")
+                  self.spec_plot.canvas.mpl_connect("button_press_event", self.on_plot_click)
+
+              def _build_waterfall_tab(self):
+                  w = QtWidgets.QWidget()
+                  lay = QtWidgets.QVBoxLayout(w)
+                  h = QtWidgets.QHBoxLayout()
+                  self.wf_bp = QtWidgets.QComboBox()
+                  self.wf_bp.addItems(WF_BANDPASS)
+                  self.wf_x = QtWidgets.QComboBox()
+                  self.wf_x.addItems(WF_XUNITS)
+                  self.wf_clip = QtWidgets.QDoubleSpinBox()
+                  self.wf_clip.setRange(50, 100)
+                  self.wf_clip.setValue(99)
+                  self.wf_clip.setSuffix(" % clip")
+                  self.wf_cmap = QtWidgets.QComboBox()
+                  self.wf_cmap.addItems(["viridis", "inferno", "magma", "plasma", "gray", "jet"])
+                  b = QtWidgets.QPushButton("Redraw")
+                  b.clicked.connect(self.draw_waterfall)
+                  for lab, wd in (("Bandpass", self.wf_bp), ("X", self.wf_x),
+                                  ("", self.wf_clip), ("Colours", self.wf_cmap)):
+                      if lab:
+                          h.addWidget(QtWidgets.QLabel(lab))
+                      h.addWidget(wd)
+                  h.addWidget(b)
+                  h.addStretch(1)
+                  lay.addLayout(h)
+                  lay.addWidget(QtWidgets.QLabel("Shows the rows currently passing the filter "
+                                                 "(tip: pick one IF, pol and Cal=F)."))
+                  self.wf_plot = MplPanel()
+                  lay.addWidget(self.wf_plot, 1)
+                  self.tabs.addTab(w, "Waterfall")
+
+              def _build_timeseries_tab(self):
+                  w = QtWidgets.QWidget()
+                  lay = QtWidgets.QVBoxLayout(w)
+                  h = QtWidgets.QHBoxLayout()
+                  self.ts_x = QtWidgets.QComboBox()
+                  self.ts_x.addItems(["Time from first row (s)", "Row number", "LST (h)"])
+                  b = QtWidgets.QPushButton("Redraw")
+                  b.clicked.connect(self.draw_timeseries)
+                  h.addWidget(QtWidgets.QLabel("X axis"))
+                  h.addWidget(self.ts_x)
+                  h.addWidget(b)
+                  h.addStretch(1)
+                  lay.addLayout(h)
+                  self.ts_plot = MplPanel()
+                  lay.addWidget(self.ts_plot, 1)
+                  self.tabs.addTab(w, "Time series")
+
+              def _build_rowdata_tab(self):
+                  self.rowdata = QtWidgets.QTableWidget(0, 2)
+                  self.rowdata.setHorizontalHeaderLabels(["Column", "Value"])
+                  self.rowdata.horizontalHeader().setStretchLastSection(True)
+                  self.rowdata.verticalHeader().setVisible(False)
+                  self.tabs.addTab(self.rowdata, "Row data")
+
+              def _build_summary_tab(self):
+                  self.summary = QtWidgets.QTableWidget(0, 0)
+                  self.summary.verticalHeader().setVisible(False)
+                  self.summary.cellDoubleClicked.connect(self.on_summary_click)
+                  self.tabs.addTab(self.summary, "Scan summary")
+
+              def _build_header_tab(self):
+                  w = QtWidgets.QWidget()
+                  lay = QtWidgets.QHBoxLayout(w)
+                  self.hdu_list = QtWidgets.QListWidget()
+                  self.hdu_list.setMaximumWidth(260)
+                  self.hdu_list.currentRowChanged.connect(self.show_header)
+                  self.hdr_text = QtWidgets.QPlainTextEdit()
+                  self.hdr_text.setReadOnly(True)
+                  self.hdr_text.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
+                  self.hdr_text.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont))
+                  lay.addWidget(self.hdu_list)
+                  lay.addWidget(self.hdr_text, 1)
+                  self.tabs.addTab(w, "FITS headers")
+
+              def _build_convert_tab(self):
+                  w = QtWidgets.QWidget()
+                  lay = QtWidgets.QVBoxLayout(w)
+                  g = QtWidgets.QGroupBox("Convert SDFITS data to FITS / PNG / JPG / BMP")
+                  f = QtWidgets.QFormLayout(g)
+                  self.cv_what = QtWidgets.QComboBox()
+                  self.cv_what.addItems(["Current spectrum (as shown on the Spectrum tab)",
+                                         "Current waterfall (rows passing the filter)",
+                                         "Every scan, calibrated (auto TP/PS/FS/Nod), each IF/pol/feed",
+                                         "Every row passing the filter, raw, one file each"])
+                  f.addRow("Convert", self.cv_what)
+                  fh = QtWidgets.QHBoxLayout()
+                  self.cv_fmt = {}
+                  for name in IMAGE_FORMATS:
+                      c = QtWidgets.QCheckBox(name)
+                      c.setChecked(name in ("FITS", "PNG"))
+                      self.cv_fmt[name] = c
+                      fh.addWidget(c)
+                  f.addRow("Formats", fh)
+                  self.cv_values = QtWidgets.QCheckBox("Also write the plotted values to <name>_spectrum.csv")
+                  f.addRow(self.cv_values)
+                  self.cv_raw = QtWidgets.QCheckBox("Also write all raw telescope data used to <name>_rawdata.csv")
+                  self.cv_raw.setChecked(True)
+                  self.cv_raw.setToolTip("Every channel of every SDFITS row behind the plot (cal on/off, "
+                                         "signal/reference, all integrations), plus the calibrated result, "
+                                         "so the plot can be reprocessed elsewhere")
+                  f.addRow(self.cv_raw)
+                  dh = QtWidgets.QHBoxLayout()
+                  self.cv_dir = QtWidgets.QLineEdit()
+                  self.cv_dir.setPlaceholderText("same folder as the SDFITS file")
+                  b_dir = QtWidgets.QPushButton("Browse...")
+                  b_dir.clicked.connect(self.browse_outdir)
+                  dh.addWidget(self.cv_dir, 1)
+                  dh.addWidget(b_dir)
+                  f.addRow("Output folder", dh)
+                  self.cv_base = QtWidgets.QLineEdit()
+                  self.cv_base.setPlaceholderText("SDFITS file name without .fits")
+                  f.addRow("Base file name", self.cv_base)
+                  self.cv_dpi = QtWidgets.QSpinBox()
+                  self.cv_dpi.setRange(50, 600)
+                  self.cv_dpi.setValue(150)
+                  f.addRow("Image resolution (dpi)", self.cv_dpi)
+                  b_go = QtWidgets.QPushButton("Convert")
+                  b_go.clicked.connect(self.run_convert)
+                  f.addRow(b_go)
+                  lay.addWidget(g)
+                  note = QtWidgets.QLabel(
+                      "Every output file gets a CSV file of the same name (e.g. name.png -> name.csv) "
+                      "plus name_rawdata.csv with every raw channel value behind the plot. The first "
+                      "holds every SDFITS column except the DATA array for each row used, plus the "
+                      "FITS header keywords, the calibration mode and the processing applied. "
+                      "Spectrum outputs use the smoothing, baseline, axis and frame settings on the "
+                      "Spectrum tab; waterfalls use the Waterfall tab settings. FITS outputs are "
+                      "standard images (1-D spectrum or 2-D waterfall) with a frequency axis.")
+                  note.setWordWrap(True)
+                  lay.addWidget(note)
+                  self.cv_log = QtWidgets.QPlainTextEdit()
+                  self.cv_log.setReadOnly(True)
+                  lay.addWidget(self.cv_log, 1)
+                  self.tabs.addTab(w, "Convert")
+
+              def _build_about_tab(self):
+                  w = QtWidgets.QWidget()
+                  lay = QtWidgets.QVBoxLayout(w)
+                  self.about_text = QtWidgets.QPlainTextEdit()
+                  self.about_text.setReadOnly(True)
+                  self.about_text.setPlainText(ABOUT_TEXT)
+                  lay.addWidget(self.about_text, 1)
+                  self.tabs.addTab(w, "About / Disclaimer")
+
+              def browse_outdir(self):
+                  d = QtWidgets.QFileDialog.getExistingDirectory(self, "Output folder", self.cv_dir.text() or "")
+                  if d:
+                      self.cv_dir.setText(d)
+
+              def _log(self, msg):
+                  self.cv_log.appendPlainText(msg)
+                  QtWidgets.QApplication.processEvents()
+
+              def run_convert(self):
+                  if self.sd is None:
+                      self.error("Nothing to convert", "Open an SDFITS file first.")
+                      return
+                  sd = self.sd
+                  fmts = [k for k in IMAGE_FORMATS if self.cv_fmt[k].isChecked()]
+                  if not fmts:
+                      self.error("No format chosen", "Tick at least one of FITS, PNG, JPG or BMP.")
+                      return
+                  outdir = self.cv_dir.text().strip() or os.path.dirname(os.path.abspath(sd.path))
+                  stem = safe_name(self.cv_base.text().strip() or os.path.splitext(sd.name)[0])
+                  base = os.path.join(outdir, stem)
+                  what = self.cv_what.currentIndex()
+                  dpi = int(self.cv_dpi.value())
+                  vals = self.cv_values.isChecked()
+                  raw = self.cv_raw.isChecked()
+                  s = self.settings()
+                  written, errors = [], 0
+                  if what == 3 and len(self.filtered) > 200:
+                      ans = QtWidgets.QMessageBox.question(
+                          self, "Many files", "This will write %d sets of files. Continue?" % len(self.filtered))
+                      if ans != QtWidgets.QMessageBox.Yes:
+                          return
+                  self._log("---- Converting %s -> %s (%s)" % (sd.name, outdir, ", ".join(fmts)))
+                  QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+                  try:
+                      os.makedirs(outdir, exist_ok=True)
+                      if what == 0:
+                          spec = getattr(self, "raw_spec", None)
+                          if spec is None:
+                              raise ValueError("Plot a spectrum on the Spectrum tab first")
+                          md = spec.meta
+                          name = "%s_scan%s_if%s_%s" % (base, md.get("scan", ""), md.get("ifnum", ""),
+                                                        safe_name(md.get("pol", "")))
+                          if md.get("mode", "").startswith("average of"):
+                              name = "%s_avg%drows" % (base, len(md.get("rows", [])))
+                          written += export_spectrum(name, fmts, sd, spec, s, vals, dpi, raw_csv=raw)
+                      elif what == 1:
+                          written += export_waterfall(base + "_waterfall", fmts, sd, self.filtered,
+                                                      self.wf_bp.currentIndex(), self.wf_x.currentText(),
+                                                      self.wf_clip.value(), self.wf_cmap.currentText(), dpi, vals, raw)
+                      elif what == 2:
+                          fig = _new_figure()
+                          for scan in sd.uniq("SCAN"):
+                              idx = sd.select(scan=scan)
+                              mode = str(sd.m("OBSMODE", "")[idx[0]]).upper()
+                              feeds = sd.uniq("FDNUM", idx)
+                              if "NOD" in mode:
+                                  feeds = feeds[:1]
+                              for ifn in sd.uniq("IFNUM", idx):
+                                  for fd in feeds:
+                                      specs, note = [], ""
+                                      for pl in sd.uniq("PLNUM", idx):
+                                          try:
+                                              sp, note = auto_calibrate(sd, scan, ifn, pl, fd, self.chk_fold.isChecked())
+                                          except Exception as e:
+                                              errors += 1
+                                              self._log("  scan %d IF %d pol %d feed %d: %s" % (scan, ifn, pl, fd, e))
+                                              continue
+                                          if sp is None:
+                                              break
+                                          specs.append(sp)
+                                      if not specs:
+                                          if note:
+                                              self._log("  skipped: %s" % note)
+                                          continue
+                                      outs = [average_pols(specs)] if (self.chk_polavg.isChecked() and len(specs) > 1) else specs
+                                      for sp in outs:
+                                          name = "%s_scan%d_if%d_fd%d_%s" % (base, scan, ifn, fd,
+                                                                             safe_name(sp.meta.get("pol", "")))
+                                          written += export_spectrum(name, fmts, sd, sp, s, vals, dpi, fig, raw)
+                                          self._log("  %s  (%s)" % (os.path.basename(name), note))
+                      else:
+                          fig = _new_figure()
+                          for i in self.filtered:
+                              written += export_spectrum("%s_row%06d" % (base, int(i)), fmts, sd,
+                                                         raw_row(sd, int(i)), s, vals, dpi, fig, raw)
+                  except Exception as e:
+                      errors += 1
+                      self._log("ERROR: %s" % e)
+                  finally:
+                      QtWidgets.QApplication.restoreOverrideCursor()
+                  for pth in written[:40]:
+                      self._log("  wrote " + os.path.basename(pth))
+                  if len(written) > 40:
+                      self._log("  ... and %d more" % (len(written) - 40))
+                  self._log("Done: %d files written to %s%s" % (len(written), outdir,
+                                                               ", %d problem(s)" % errors if errors else ""))
+
+              # ------------------------------------------------------- file I/O
+              def dragEnterEvent(self, e):
+                  if e.mimeData().hasUrls():
+                      e.acceptProposedAction()
+
+              def dropEvent(self, e):
+                  urls = e.mimeData().urls()
+                  if urls:
+                      self.open_file(urls[0].toLocalFile())
+
+              def choose_file(self):
+                  path, _ = QtWidgets.QFileDialog.getOpenFileName(
+                      self, "Open SDFITS file", "",
+                      "FITS files (*.fits *.fit *.fts *.sdfits *.FITS);;All files (*)")
+                  if path:
+                      self.open_file(path)
+
+              def make_demo(self):
+                  path, _ = QtWidgets.QFileDialog.getSaveFileName(
+                      self, "Write demo SDFITS file", "gbt_demo_sdfits.fits", "FITS (*.fits)")
+                  if path:
+                      try:
+                          write_demo_sdfits(path)
+                          self.open_file(path)
+                      except Exception as e:
+                          self.error("Could not write demo file", e)
+
+              def error(self, title, e):
+                  QtWidgets.QMessageBox.warning(self, title, "%s\n\n%s" % (title, e))
+
+              def open_file(self, path):
+                  if path.endswith(".txt") and not os.path.exists(path):
+                      path = path[:-4]
+                  try:
+                      QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+                      if self.sd is not None:
+                          self.sd.close()
+                          self.sd = None
+                      self.sd = SDFits(path)
+                  except Exception as e:
+                      self.sd = None
+                      self.error("Could not open %s" % os.path.basename(path), e)
+                      return
+                  finally:
+                      QtWidgets.QApplication.restoreOverrideCursor()
+                  sd = self.sd
+                  h0 = sd.fits.hdus[0].header
+                  tel = h0.get("TELESCOP", "") or sd.tables[0].header.get("TELESCOP", "")
+                  self.lbl_file.setText(("[%s BETA] " % VERSION) + "<b>%s</b> - %s, %d rows in %d table(s), %d scans, %s chans" % (
+                      sd.name, tel or "SDFITS", sd.nrows, len(sd.tables), len(sd.uniq("SCAN")),
+                      "/".join(str(t.colmap["DATA"]["repeat"]) for t in sd.tables)))
+                  self._fill_filters()
+                  self._fill_cal_controls()
+                  self._fill_headers()
+                  self._fill_summary()
+                  self.exclude = []
+                  self.restf.clear()
+                  self.apply_filter()
+                  if sd.nrows:
+                      self.table.selectRow(0)
+
+              def _fill_filters(self):
+                  sd = self.sd
+                  for key, c in self.cb.items():
+                      c.blockSignals(True)
+                      c.clear()
+                      c.addItem("All")
+                      if key in ("CAL_B", "SIG_B"):
+                          c.addItems(["T", "F"])
+                      else:
+                          for v in sd.uniq(key):
+                              c.addItem(str(v) if isinstance(v, str) else _fmt_int(v))
+                      c.blockSignals(False)
+
+              def _fill_cal_controls(self):
+                  sd = self.sd
+                  for c, key in ((self.cal_scan, "SCAN"), (self.cal_if, "IFNUM"),
+                                 (self.cal_pol, "PLNUM"), (self.cal_feed, "FDNUM")):
+                      c.blockSignals(True)
+                      c.clear()
+                      for v in sd.uniq(key):
+                          label = _fmt_int(v)
+                          if key == "SCAN":
+                              i0 = np.nonzero(sd.meta["SCAN"] == v)[0][0]
+                              label += "  %s %s" % (sd.meta["OBJECT"][i0], sd.m("OBSMODE", "")[i0])
+                          if key == "PLNUM":
+                              i0 = np.nonzero(sd.meta["PLNUM"] == v)[0][0]
+                              label += "  %s" % sd.meta["POL"][i0]
+                          c.addItem(label, float(v))
+                      c.blockSignals(False)
+                  # choose a sensible default mode for the first scan
+                  self._guess_mode()
+
+              def _guess_mode(self):
+                  sd = self.sd
+                  if self.cal_scan.count() == 0:
+                      return
+                  s = self.cal_scan.currentData()
+                  i0 = np.nonzero(sd.meta["SCAN"] == s)[0][0]
+                  mode = str(sd.m("OBSMODE", "")[i0]).upper()
+                  if "PSWITCH" in mode or mode.startswith("ONOFF") or mode.startswith("OFFON"):
+                      self.mode.setCurrentIndex(2)
+                  elif "FSWITCH" in mode:
+                      self.mode.setCurrentIndex(3)
+                  elif "NOD" in mode:
+                      self.mode.setCurrentIndex(4)
+
+              def _fill_headers(self):
+                  self.hdu_list.clear()
+                  for h in self.sd.fits.hdus:
+                      extra = ""
+                      if h.is_bintable:
+                          extra = " (%d rows, %d cols)" % (h.nrows, len(h.columns))
+                      self.hdu_list.addItem("HDU %d: %s %s%s" % (h.index, h.kind, h.name, extra))
+                  self.hdu_list.setCurrentRow(0)
+
+              def show_header(self, k):
+                  if self.sd is None or k < 0 or k >= len(self.sd.fits.hdus):
+                      return
+                  h = self.sd.fits.hdus[k]
+                  txt = h.header.text()
+                  if h.is_bintable:
+                      txt += "\n\n---- Columns ----\n"
+                      for c in h.columns:
+                          txt += "%3d  %-12s %4d%s  %-8s %s\n" % (c["index"], c["name"], c["repeat"],
+                                                                  c["code"], c["unit"],
+                                                                  c["tdim"] or "")
+                  self.hdr_text.setPlainText(txt)
+
+              def _fill_summary(self):
+                  rows = self.sd.scan_summary()
+                  self.summary.clear()
+                  if not rows:
+                      return
+                  keys = list(rows[0].keys())
+                  self.summary.setColumnCount(len(keys))
+                  self.summary.setRowCount(len(rows))
+                  self.summary.setHorizontalHeaderLabels(keys)
+                  for r, d in enumerate(rows):
+                      for c, k in enumerate(keys):
+                          it = QtWidgets.QTableWidgetItem(str(d[k]))
+                          it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEditable)
+                          self.summary.setItem(r, c, it)
+                  self.summary.resizeColumnsToContents()
+
+              def on_summary_click(self, r, c):
+                  item = self.summary.item(r, 0)
+                  if item is None:
+                      return
+                  scan = float(item.text())
+                  k = self.cal_scan.findData(scan)
+                  if k >= 0:
+                      self.cal_scan.setCurrentIndex(k)
+                      self._guess_mode()
+                      self.tabs.setCurrentIndex(0)
+                      self.compute()
+
+              # ------------------------------------------------------ filtering
+              def _filter_value(self, key):
+                  t = self.cb[key].currentText()
+                  if t == "All":
+                      return None
+                  if key in ("CAL_B", "SIG_B"):
+                      return t == "T"
+                  if key == "OBJECT":
+                      return t
+                  return float(t)
+
+              def apply_filter(self, *a):
+                  if self.sd is None:
+                      return
+                  idx = self.sd.select(scan=self._filter_value("SCAN"),
+                                       obj=self._filter_value("OBJECT"),
+                                       ifnum=self._filter_value("IFNUM"),
+                                       plnum=self._filter_value("PLNUM"),
+                                       fdnum=self._filter_value("FDNUM"),
+                                       cal=self._filter_value("CAL_B"),
+                                       sig=self._filter_value("SIG_B"))
+                  self.filtered = idx
+                  self.model.set_data(self.sd, idx)
+                  self.table.resizeColumnsToContents()
+                  self.lbl_rows.setText("%d of %d rows" % (len(idx), self.sd.nrows))
+                  scan = self._filter_value("SCAN")
+                  if scan is not None:
+                      k = self.cal_scan.findData(scan)
+                      if k >= 0:
+                          self.cal_scan.setCurrentIndex(k)
+                  if self.tabs.currentIndex() == 1:
+                      self.draw_waterfall()
+                  elif self.tabs.currentIndex() == 2:
+                      self.draw_timeseries()
+
+              def selected_rows(self):
+                  sel = self.table.selectionModel().selectedRows()
+                  return np.array(sorted(int(self.model.rows[s.row()]) for s in sel), np.int64)
+
+              def on_selection(self, *a):
+                  rows = self.selected_rows()
+                  if len(rows) == 0:
+                      return
+                  self.fill_rowdata(int(rows[0]))
+                  if self.mode.currentIndex() == 0:
+                      self.compute()
+
+              def fill_rowdata(self, i):
+                  items = self.sd.row_dict(i)
+                  self.rowdata.setRowCount(len(items))
+                  for r, (k, v) in enumerate(items):
+                      self.rowdata.setItem(r, 0, QtWidgets.QTableWidgetItem(str(k)))
+                      self.rowdata.setItem(r, 1, QtWidgets.QTableWidgetItem(str(v)))
+                  self.rowdata.resizeColumnToContents(0)
+
+              def on_tab(self, k):
+                  if k == 1:
+                      self.draw_waterfall()
+                  elif k == 2:
+                      self.draw_timeseries()
+
+              # ---------------------------------------------------- computation
+              def compute(self, *a):
+                  if self.sd is None:
+                      return
+                  sd = self.sd
+                  m = self.mode.currentIndex()
+                  try:
+                      if m == 0:
+                          rows = self.selected_rows()
+                          if len(rows) == 0:
+                              return
+                          spec = average_rows(sd, rows)
+                      else:
+                          scan = self.cal_scan.currentData()
+                          ifn = self.cal_if.currentData() or 0.0
+                          fdn = self.cal_feed.currentData() or 0.0
+                          pols = [self.cal_pol.itemData(k) for k in range(self.cal_pol.count())] \
+                              if self.chk_polavg.isChecked() else [self.cal_pol.currentData() or 0.0]
+                          out = []
+                          for pl in pols:
+                              if m == 1:
+                                  out.append(gettp(sd, scan, ifn, pl, fdn))
+                              elif m == 2:
+                                  out.append(getps(sd, scan, ifn, pl, fdn))
+                              elif m == 3:
+                                  out.append(getfs(sd, scan, ifn, pl, fdn, self.chk_fold.isChecked()))
+                              else:
+                                  out.append(getnod(sd, scan, ifn, pl))
+                          spec = out[0] if len(out) == 1 else average_pols(out)
+                  except Exception as e:
+                      self.stats.setPlainText("Could not compute spectrum:\n%s" % e)
+                      self.spec_plot.fig.clear()
+                      self.spec_plot.canvas.draw_idle()
+                      return
+                  self.raw_spec = spec
+                  self.reprocess()
+
+              def _restfreq(self, spec):
+                  t = self.restf.text().strip()
+                  if t:
+                      try:
+                          return float(t) * 1e6
+                      except ValueError:
+                          pass
+                  return spec.meta.get("restfreq", np.nan)
+
+              def settings(self):
+                  s = default_settings()
+                  rf = None
+                  t = self.restf.text().strip()
+                  if t:
+                      try:
+                          rf = float(t) * 1e6
+                      except ValueError:
+                          rf = None
+                  s.update(hanning=self.chk_hann.isChecked(), boxcar=int(self.sp_smooth.value()),
+                           base_order=int(self.sp_base.value()), edge_pct=float(self.sp_edge.value()),
+                           exclude=list(self.exclude), xunit=self.xunit.currentText(),
+                           veldef=self.veldef.currentText(), apply_vframe=self.frame.currentIndex() == 0,
+                           restfreq=rf, show_baseline=self.chk_showbase.isChecked())
+                  return s
+
+              def reprocess(self, *a):
+                  spec = getattr(self, "raw_spec", None)
+                  if spec is None:
+                      return
+                  s = self.settings()
+                  p = process_spectrum(spec, s)
+                  self.current = Spectrum(spec.freq, p["yplot"], spec.units, spec.meta, spec.label)
+                  self.current_x = (p["x"], p["xlabel"])
+                  draw_spectrum(self.spec_plot.fig, spec, p, s)
+                  self.spec_plot.canvas.draw_idle()
+                  self.stats.setPlainText("\n".join(spectrum_info_lines(spec, p, s)))
+
+              # ----------------------------------------------------- regions
+              def start_region(self):
+                  self._pending_click = []
+                  self.b_region.setText("Click 2 points...")
+
+              def clear_regions(self):
+                  self.exclude = []
+                  self.reprocess()
+
+              def on_plot_click(self, ev):
+                  if self._pending_click is None or ev.inaxes is None or ev.xdata is None:
+                      return
+                  if self.spec_plot.toolbar.mode:
+                      return
+                  self._pending_click.append(ev.xdata)
+                  if len(self._pending_click) == 2:
+                      a, b = self._pending_click
+                      self.exclude.append((min(a, b), max(a, b)))
+                      self._pending_click = None
+                      self.b_region.setText("Mark line region")
+                      self.reprocess()
+
+              # ----------------------------------------------------- waterfall
+              def draw_waterfall(self):
+                  fig = self.wf_plot.fig
+                  fig.clear()
+                  if self.sd is None or len(self.filtered) == 0:
+                      self.wf_plot.canvas.draw_idle()
+                      return
+                  try:
+                      w = waterfall_data(self.sd, self.filtered, self.wf_bp.currentIndex(),
+                                         self.wf_x.currentText())
+                      draw_waterfall(fig, w, self.wf_clip.value(), self.wf_cmap.currentText(), self.sd.name)
+                  except Exception as e:
+                      fig.text(0.5, 0.5, "Cannot draw waterfall: %s" % e, ha="center")
+                  self.wf_plot.canvas.draw_idle()
+
+              # --------------------------------------------------- time series
+              def draw_timeseries(self):
+                  fig = self.ts_plot.fig
+                  fig.clear()
+                  if self.sd is None or len(self.filtered) == 0:
+                      self.ts_plot.canvas.draw_idle()
+                      return
+                  sd = self.sd
+                  rows = self.filtered
+                  step = max(1, int(math.ceil(len(rows) / 20000)))
+                  rows = rows[::step]
+                  tp = np.empty(len(rows))
+                  for k, r in enumerate(rows):
+                      d = sd.spectrum(int(r))
+                      tp[k] = np.nanmean(d[_inner(len(d))])
+                  xs = self.ts_x.currentIndex()
+                  if xs == 0:
+                      x, xlab = sd.meta["TIME_S"][rows], "Time from first row in file (s)"
+                  elif xs == 1:
+                      x, xlab = rows.astype(float), "Row number"
+                  else:
+                      x, xlab = sd.m("LST")[rows] / 3600.0, "LST (h)"
+                  axs = fig.subplots(3, 1, sharex=True)
+                  cal = sd.meta["CAL_B"][rows]
+                  for flag, colr, lab in ((False, "C0", "Cal off"), (True, "C1", "Cal on")):
+                      sel = cal == flag
+                      if sel.any():
+                          axs[0].plot(x[sel], tp[sel], ".", ms=3, color=colr, label=lab)
+                  axs[0].set_ylabel("Total power\n(mean inner 80%)")
+                  axs[0].legend(fontsize=8)
+                  axs[0].set_title("%s - %d rows" % (sd.name, len(rows)), fontsize=9)
+                  axs[1].plot(x, sd.m("TSYS")[rows], ".", ms=3, color="C2")
+                  axs[1].set_ylabel("TSYS (K)\nfrom file")
+                  axs[2].plot(x, sd.m("ELEVATIO")[rows], ".", ms=3, color="C4", label="Elevation")
+                  axs[2].plot(x, sd.m("AZIMUTH")[rows], ".", ms=3, color="C5", label="Azimuth")
+                  axs[2].set_ylabel("deg")
+                  axs[2].legend(fontsize=8)
+                  axs[2].set_xlabel(xlab)
+                  for a in axs:
+                      a.grid(alpha=0.3)
+                  self.ts_plot.canvas.draw_idle()
+
+              # ------------------------------------------------------- export
+              def export_csv(self):
+                  if self.current is None:
+                      self.error("Nothing to export", "Plot a spectrum first.")
+                      return
+                  path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export spectrum", "spectrum.csv",
+                                                                  "CSV (*.csv)")
+                  if not path:
+                      return
+                  s = self.current
+                  f = s.freq
+                  fframe = doppler_frame(f, s.meta.get("vframe", 0.0))
+                  v = freq_to_vel(fframe, self._restfreq(s), self.veldef.currentText())
+                  try:
+                      with open(path, "w") as fh:
+                          fh.write("# GBT SDFITS Viewer %s BETA export\n" % VERSION)
+                          fh.write("# file: %s\n# label: %s\n# mode: %s\n" % (self.sd.name, s.label,
+                                                                             s.meta.get("mode", "")))
+                          fh.write("# object: %s  scan: %s  Tsys: %s K  units: %s\n" % (
+                              s.meta.get("object", ""), s.meta.get("scan", ""),
+                              _fmt(s.meta.get("tsys", np.nan), "%.3f"), s.units))
+                          fh.write("channel,freq_topo_MHz,freq_frame_MHz,velocity_kms,value\n")
+                          for k in range(len(f)):
+                              fh.write("%d,%.6f,%.6f,%.4f,%.6g\n" % (k, f[k] / 1e6, fframe[k] / 1e6, v[k], s.data[k]))
+                  except Exception as e:
+                      self.error("Export failed", e)
+
+              def export_summary(self):
+                  if self.sd is None:
+                      return
+                  path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export scan summary",
+                                                                  "scan_summary.csv", "CSV (*.csv)")
+                  if not path:
+                      return
+                  rows = self.sd.scan_summary()
+                  try:
+                      with open(path, "w") as fh:
+                          if rows:
+                              fh.write(",".join(rows[0].keys()) + "\n")
+                              for d in rows:
+                                  fh.write(",".join('"%s"' % d[k] for k in d) + "\n")
+                  except Exception as e:
+                      self.error("Export failed", e)
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 8
+    - 140
+    rotation: 0
+    state: enabled
+- name: snippet_viewer
+  id: snippet
+  parameters:
+    alias: ''
+    code: |
+      # Build the SDFITS viewer GUI inside the GNU Radio Qt window
+      viewer = sdfits_core.SDFITSViewer(tb, initial_file=tb.fits_file)
+      tb.top_layout.addWidget(viewer)
+      tb.sdfits_viewer = viewer
+      tb.resize(1500, 950)
+      tb.setWindowTitle("GBT SDFITS Viewer %s BETA %s" % (sdfits_core.VERSION, sdfits_core.RELEASE_DDMMYY))
+    comment: Adds the viewer to the window
+    priority: '0'
+    section: main_after_init
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 200
+    - 140
+    rotation: 0
+    state: enabled
+- name: blocks_null_source_0
+  id: blocks_null_source
+  parameters:
+    affinity: ''
+    alias: ''
+    bus_structure_source: '[[0,],]'
+    comment: ''
+    maxoutbuf: '0'
+    minoutbuf: '0'
+    num_outputs: '1'
+    type: float
+    vlen: '1'
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 8
+    - 260
+    rotation: 0
+    state: enabled
+- name: blocks_throttle2_0
+  id: blocks_throttle2
+  parameters:
+    affinity: ''
+    alias: ''
+    comment: ''
+    ignoretag: 'True'
+    limit: auto
+    maximum: '0.1'
+    maxoutbuf: '0'
+    minoutbuf: '0'
+    samples_per_second: samp_rate
+    type: float
+    vlen: '1'
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 200
+    - 256
+    rotation: 0
+    state: enabled
+- name: blocks_null_sink_0
+  id: blocks_null_sink
+  parameters:
+    affinity: ''
+    alias: ''
+    bus_structure_sink: '[[0,],]'
+    comment: ''
+    num_inputs: '1'
+    type: float
+    vlen: '1'
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 400
+    - 260
+    rotation: 0
+    state: enabled
+connections:
+- - blocks_null_source_0
+  - '0'
+  - blocks_throttle2_0
+  - '0'
+- - blocks_throttle2_0
+  - '0'
+  - blocks_null_sink_0
+  - '0'
+metadata:
+  file_format: 1
+  grc_version: 3.10.9.2
